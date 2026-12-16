@@ -2825,9 +2825,31 @@ fn transport(
     ]
 }
 
+fn monitor_heading(state: &UiState, active: PlaybackMonitor, tabbed: bool) -> BoxedWidget {
+    let mut row = Flex::row().gap(6.0).align(Align::Center);
+    if tabbed {
+        for (label, target) in [
+            ("Source", PlaybackMonitor::Source),
+            ("Program", PlaybackMonitor::Program),
+        ] {
+            row = row.child(chip(label, active == target, state, move |state| {
+                state.show_monitor(target);
+            }));
+        }
+    } else {
+        let (label, color) = match active {
+            PlaybackMonitor::Program => ("Program", PLAYHEAD),
+            PlaybackMonitor::Source => ("Source", VIDEO),
+        };
+        row = row
+            .child(dot(color, 7.0))
+            .child(heading(label, text_color(), 13.0));
+    }
+    Box::new(row)
+}
+
 fn monitor(
-    title: &str,
-    accent: Color,
+    heading: BoxedWidget,
     detail: String,
     actions: Vec<BoxedWidget>,
     stage: BoxedWidget,
@@ -2846,8 +2868,7 @@ fn monitor(
                     .height(28.0)
                     .gap(8.0)
                     .align(Align::Center)
-                    .child(dot(accent, 7.0))
-                    .child(heading(title, text_color(), 13.0))
+                    .child(heading)
                     .child(text(detail, muted(), 11.0))
                     .child(spacer()),
                 actions,
@@ -4863,6 +4884,12 @@ pub(crate) fn build(state: &UiState, viewport: Size) -> BoxedWidget {
     let project = editor.project();
     let compact = viewport.width < 1200.0;
     let narrow = viewport.width < 1000.0;
+    let tabbed = state.settings.get().tabbed_monitor;
+    let active_monitor = if tabbed {
+        state.visible_monitor.get()
+    } else {
+        PlaybackMonitor::Program
+    };
     let busy = state.busy.get();
     let exports = state.export_queue.get();
     let exporting = exports.active().is_some();
@@ -5057,8 +5084,7 @@ pub(crate) fn build(state: &UiState, viewport: Size) -> BoxedWidget {
     let content = SequenceContent::of(project);
     let program_playing = state.program.playing.get();
     let program = monitor(
-        "Program",
-        PLAYHEAD,
+        monitor_heading(state, PlaybackMonitor::Program, tabbed),
         "Sequence".into(),
         vec![text(
             format!("{}p · {}", project.settings().height, frame_rate_label(fps)),
@@ -5230,8 +5256,7 @@ pub(crate) fn build(state: &UiState, viewport: Size) -> BoxedWidget {
             (None, None) => Vec::new(),
         };
     let source = monitor(
-        "Source",
-        VIDEO,
+        monitor_heading(state, PlaybackMonitor::Source, tabbed),
         source_name.map_or_else(
             || "Empty".into(),
             |name| fit(&name, if compact { 100.0 } else { 200.0 }, 11.0),
@@ -5464,8 +5489,20 @@ pub(crate) fn build(state: &UiState, viewport: Size) -> BoxedWidget {
     let status_height = 24.0;
     let workspace_height =
         (viewport.height - 46.0 - timeline_height - status_height - 6.0 * 3.0).max(150.0);
-    let side_width = if compact { 236.0 } else { 264.0 };
-    let monitors = Box::new(Flex::row().gap(6.0).grow(1.0).child(source).child(program));
+    let side_width = match (tabbed && !narrow, compact) {
+        (true, true) => 276.0,
+        (true, false) => 328.0,
+        (false, true) => 236.0,
+        (false, false) => 264.0,
+    };
+    let monitor_row = Flex::row().gap(6.0).grow(1.0);
+    let monitors = Box::new(if !tabbed {
+        monitor_row.child(source).child(program)
+    } else if active_monitor == PlaybackMonitor::Source {
+        monitor_row.child(source)
+    } else {
+        monitor_row.child(program)
+    });
     let left = if compact && state.sidebar.get() == Sidebar::Inspector {
         inspector(state, project, side_width, busy)
     } else {
@@ -5480,7 +5517,12 @@ pub(crate) fn build(state: &UiState, viewport: Size) -> BoxedWidget {
     let workspace: BoxedWidget = Box::new(if compact {
         workspace
     } else {
-        workspace.child(inspector(state, project, 292.0, busy))
+        workspace.child(inspector(
+            state,
+            project,
+            if tabbed { 348.0 } else { 292.0 },
+            busy,
+        ))
     });
 
     let mut status = Flex::row()
@@ -8036,6 +8078,57 @@ mod tests {
         scene.hit_test(Point { x: 23.0, y: 22.0 }).unwrap()();
         assert!(!state.settings.peek().library_sidebar_collapsed);
         assert!(!state.dirty.peek());
+    }
+
+    #[test]
+    fn tabbed_monitor_shows_only_the_active_stage_and_timeline_press_keeps_drag_stable() {
+        let state = UiState::new();
+        let mut settings = state.settings.peek();
+        settings.tabbed_monitor = false;
+        state.settings.set(settings);
+        let has =
+            |painter: &TestPainter, label: &str| painter.labels.iter().any(|text| text == label);
+        let dual = render(&state, 1280.0, 896.0);
+        assert!(has(&dual, "No source selected"));
+        assert!(has(&dual, "Start your edit"));
+
+        state.toggle_monitor_layout();
+        let mut painter = TestPainter::default();
+        let scene = creamui::reactive::with_context_scope(|| {
+            creamui::reactive::provide_context(creamui::ThemeProvider::new(creamui::Theme::dark()));
+            let size = Size {
+                width: 1280.0,
+                height: 896.0,
+            };
+            Renderer::new().render(build(&state, size), size, &mut painter)
+        });
+        assert!(!has(&painter, "No source selected"));
+        assert!(has(&painter, "Start your edit"));
+        let tab = painter
+            .bounds
+            .iter()
+            .find(|(label, _)| label == "Source")
+            .unwrap()
+            .1;
+        scene
+            .hit_test(Point {
+                x: tab.x + tab.width / 2.0,
+                y: tab.y + tab.height / 2.0,
+            })
+            .unwrap()();
+        let source = render(&state, 1100.0, 896.0);
+        assert!(has(&source, "No source selected"));
+        assert!(!has(&source, "Start your edit"));
+
+        assert!(state.add_title());
+        state.show_monitor(PlaybackMonitor::Source);
+        let timeline = view(&state);
+        press(&timeline, at(12.0), 12.0);
+        assert!(state.visible_monitor.peek() == PlaybackMonitor::Source);
+        drag_to(&timeline, at(15.75), 12.0);
+        release(&timeline);
+        assert!(state.visible_monitor.peek() == PlaybackMonitor::Program);
+        assert_eq!(state.program.position.peek(), 15);
     }
 
     #[test]

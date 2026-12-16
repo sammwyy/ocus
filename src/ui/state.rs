@@ -351,6 +351,8 @@ pub(crate) struct UiState {
     pub program: Monitor,
     pub source: Monitor,
     last_playback_monitor: Rc<Cell<PlaybackMonitor>>,
+    pub(super) visible_monitor: Signal<PlaybackMonitor>,
+    pub(super) timeline_monitor_switch: Rc<Cell<Option<bool>>>,
     pub preview_available: Signal<bool>,
     pub project_path: Signal<Option<PathBuf>>,
     pub edl_rate_prompt: Signal<Option<(PathBuf, bool)>>,
@@ -533,6 +535,8 @@ impl UiState {
             program: Monitor::new(),
             source: Monitor::new(),
             last_playback_monitor: Rc::new(Cell::new(PlaybackMonitor::Program)),
+            visible_monitor: Signal::new(PlaybackMonitor::Program),
+            timeline_monitor_switch: Rc::new(Cell::new(None)),
             preview_available: Signal::new(false),
             project_path: Signal::new(None),
             edl_rate_prompt: Signal::new(None),
@@ -878,6 +882,37 @@ impl UiState {
         let mut settings = self.settings.peek();
         settings.library_sidebar_collapsed = !settings.library_sidebar_collapsed;
         self.update_settings(settings);
+    }
+
+    pub(super) fn toggle_monitor_layout(&self) {
+        let mut settings = self.settings.peek();
+        settings.tabbed_monitor = !settings.tabbed_monitor;
+        creamui::reactive::batch(|| {
+            self.update_settings(settings);
+            self.show_monitor(self.last_playback_monitor.get());
+        });
+    }
+
+    pub(super) fn show_monitor(&self, monitor: PlaybackMonitor) {
+        if !self.settings.peek().tabbed_monitor {
+            return;
+        }
+        // Switching stages can change CreamUI's positional drag indices.
+        if monitor == PlaybackMonitor::Program && self.timeline_monitor_switch.get().is_some() {
+            self.timeline_monitor_switch.set(Some(true));
+            return;
+        }
+        creamui::reactive::batch(|| {
+            self.last_playback_monitor.set(monitor);
+            if self.visible_monitor.peek() != monitor {
+                match monitor {
+                    PlaybackMonitor::Program if self.source.playing.peek() => self.pause_source(),
+                    PlaybackMonitor::Source if self.program.playing.peek() => self.pause(),
+                    _ => {}
+                }
+                self.visible_monitor.set(monitor);
+            }
+        });
     }
 
     pub fn toggle_video_track_order(&self) {
@@ -1461,8 +1496,19 @@ impl UiState {
         if self.busy.peek() {
             return false;
         }
+        let timeline = !matches!(
+            command,
+            Command::ImportMedia(_)
+                | Command::ReprobeMedia(_)
+                | Command::RelinkMedia(_)
+                | Command::RestoreMedia { .. }
+                | Command::SetLastExport(_)
+        );
         let changed = self.editor.borrow_mut().apply(command);
         if changed {
+            if timeline {
+                self.show_monitor(PlaybackMonitor::Program);
+            }
             self.refresh_after_edit("");
         } else {
             self.status
@@ -1529,6 +1575,7 @@ impl UiState {
             return;
         }
         if self.editor.borrow_mut().undo() {
+            self.show_monitor(PlaybackMonitor::Program);
             self.refresh_after_edit("Undid edit");
             self.sync_title_controllers();
         }
@@ -1539,6 +1586,7 @@ impl UiState {
             return;
         }
         if self.editor.borrow_mut().redo() {
+            self.show_monitor(PlaybackMonitor::Program);
             self.refresh_after_edit("Redid edit");
             self.sync_title_controllers();
         }
@@ -1646,6 +1694,7 @@ impl UiState {
     }
 
     pub fn focus_frame(&self, frame: u64) {
+        self.show_monitor(PlaybackMonitor::Program);
         self.program.position.set(frame);
         self.follow_playhead(frame);
         self.request_preview();
@@ -1661,6 +1710,8 @@ impl UiState {
             || matches!(self.program.preview.peek(), PreviewState::Failed(_))
         {
             self.focus_frame(frame);
+        } else {
+            self.show_monitor(PlaybackMonitor::Program);
         }
     }
 
@@ -1680,10 +1731,12 @@ impl UiState {
     pub(super) fn toggle_playback_monitor(&self, target: PlaybackMonitor) {
         match target {
             PlaybackMonitor::Program if self.program.playing.peek() => {
+                self.show_monitor(target);
                 self.last_playback_monitor.set(target);
                 self.pause();
             }
             PlaybackMonitor::Source if self.source.playing.peek() => {
+                self.show_monitor(target);
                 self.last_playback_monitor.set(target);
                 self.pause_source();
             }
@@ -1706,6 +1759,7 @@ impl UiState {
             return;
         }
         self.last_playback_monitor.set(PlaybackMonitor::Program);
+        self.show_monitor(PlaybackMonitor::Program);
         self.pause_source();
         self.audio_failed.set(false);
         self.program.playing.set(true);
@@ -1911,6 +1965,9 @@ impl UiState {
         selection.retain(|clip| seen.insert(*clip));
         selection.reverse();
         let previous = self.primary_clip();
+        if !selection.is_empty() {
+            self.show_monitor(PlaybackMonitor::Program);
+        }
         if self.selected.peek() == selection {
             self.selected_detail.set(None);
             return;
@@ -1989,6 +2046,7 @@ impl UiState {
     }
 
     pub fn select_media(&self, media_id: u64) {
+        self.show_monitor(PlaybackMonitor::Source);
         self.selected_timed_effect.set(None);
         if self.selected_media.peek() == Some(media_id) && self.selected.peek().is_empty() {
             return;
@@ -2020,6 +2078,7 @@ impl UiState {
             return;
         }
         self.last_playback_monitor.set(PlaybackMonitor::Source);
+        self.show_monitor(PlaybackMonitor::Source);
         self.pause();
         self.audio_failed.set(false);
         self.source.playing.set(true);
@@ -2034,6 +2093,7 @@ impl UiState {
     }
 
     pub fn seek_source(&self, frame: u64) {
+        self.show_monitor(PlaybackMonitor::Source);
         if self.source.position.peek() == frame
             && !matches!(self.source.preview.peek(), PreviewState::Failed(_))
         {
@@ -2434,6 +2494,7 @@ impl UiState {
         self.program.preview.set(PreviewState::Ready);
         self.source.preview.set(PreviewState::Ready);
         self.last_playback_monitor.set(PlaybackMonitor::Program);
+        self.visible_monitor.set(PlaybackMonitor::Program);
         self.pause();
         self.pause_source();
         self.clear_title_gesture();

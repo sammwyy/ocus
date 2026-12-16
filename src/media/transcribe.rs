@@ -294,6 +294,7 @@ mod tests {
         let duration = media.duration_us.unwrap().div_ceil(1_000_000 / 30);
         let plan = AudioPlan {
             sources: vec![audio::AudioSource {
+                timed_effects: Vec::new(),
                 path,
                 start: 0,
                 source_start: 0,

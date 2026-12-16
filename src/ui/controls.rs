@@ -364,18 +364,27 @@ fn numeric_row_impl(
     preview: Option<NumericPreview>,
     change: impl Fn(&UiState, f64) + 'static,
 ) -> BoxedWidget {
-    let Some(target) = state.primary_clip() else {
+    let numeric_target = |state: &UiState| {
+        state.primary_clip().or_else(|| {
+            state
+                .selected_timed_effect
+                .get()
+                .map(|id| (crate::timeline::EFFECTS_TRACK_ID, id))
+        })
+    };
+    let Some(target) = numeric_target(state) else {
         return text(spec.label, muted(), 11.0);
     };
     let enabled = enabled
         && !state.busy.get()
-        && state
-            .editor
-            .borrow()
-            .project()
-            .tracks()
-            .iter()
-            .any(|t| t.id == target.0 && !t.locked);
+        && (target.0 == crate::timeline::EFFECTS_TRACK_ID
+            || state
+                .editor
+                .borrow()
+                .project()
+                .tracks()
+                .iter()
+                .any(|t| t.id == target.0 && !t.locked));
     let data = {
         let mut inputs = state.numeric_inputs.borrow_mut();
         inputs.retain(|(clip, _), _| *clip == target);
@@ -405,7 +414,7 @@ fn numeric_row_impl(
         let data = data.clone();
         Rc::new(move |value| {
             if !enabled
-                || state.primary_clip() != Some(target)
+                || numeric_target(&state) != Some(target)
                 || state.busy.peek()
                 || !state
                     .numeric_inputs
@@ -1846,62 +1855,6 @@ impl Widget for StabilizationSlider {
     fn cursor_icon(&self) -> Option<CursorIcon> {
         Some(CursorIcon::Pointer)
     }
-}
-
-/// One equal-width option of a segmented control: an optional glyph, an
-/// optional label and a count badge.
-pub(super) fn segment(
-    icon: Option<Glyph>,
-    label: Option<&str>,
-    help: Help,
-    count: usize,
-    active: bool,
-    state: &UiState,
-    operation: impl Fn(&UiState) + 'static,
-) -> BoxedWidget {
-    let button_state = state.clone();
-    let color = if active { text_color() } else { muted() };
-    let mut style = Style::default()
-        .flex_row()
-        .align(Align::Center)
-        .justify(Justify::Center)
-        .gap(6.0)
-        .height(30.0)
-        .grow(1.0)
-        .basis(0.0);
-    style.min_size.width = Dimension::Length(0.0);
-    let mut children = Vec::new();
-    if let Some(icon) = icon {
-        children.push(glyph(icon, if active { accent() } else { muted() }, 14.0));
-    }
-    if let Some(label) = label {
-        children.push(text(label, color, 11.0));
-    }
-    children.push(Box::new(
-        creamui::widgets::layout::Flex::row()
-            .padding_xy(5.0, 1.0)
-            .background(if active { background() } else { panel_raised() })
-            .corner_radius(6.0)
-            .child(text(
-                count.to_string(),
-                if active { text_color() } else { faint() },
-                10.0,
-            )),
-    ));
-    let button = Box::new(
-        RawButton::new(style, move || operation(&button_state))
-            .with_children(children)
-            .background(if active { surface_hover() } else { CLEAR })
-            .border(if active { border() } else { CLEAR }, 1.0)
-            .corner_radius(7.0)
-            .hover_style(StateStyle::new().background(if active {
-                surface_hover()
-            } else {
-                surface()
-            }))
-            .focus_style(StateStyle::new().outline(accent(), 2.0)),
-    );
-    with_help(button, help, state)
 }
 
 /// A full-width, borderless row that highlights on hover and runs

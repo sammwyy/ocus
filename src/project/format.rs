@@ -66,7 +66,41 @@ pub(super) fn from_json_with_repairs(json: &str) -> Result<(Project, usize), ser
         .project
         .validate()
         .map_err(<serde_json::Error as serde::de::Error>::custom)?;
-    Ok((document.project, repaired))
+    let mut migrated = 0;
+    if document.project.effects_track.is_none() {
+        use crate::timeline::effects::{TimedEffect, TimedEffectSettings};
+        let mut effects = Vec::new();
+        for track in &mut document.project.tracks {
+            for clip in &mut track.clips {
+                for kind in clip
+                    .effect_stack
+                    .clone()
+                    .into_iter()
+                    .filter(|kind| kind.is_timed())
+                {
+                    if let Some(settings) = TimedEffectSettings::take_from_clip(kind, clip)
+                        && settings.kind() == kind
+                    {
+                        effects.push(TimedEffect {
+                            id: effects.len() as u64,
+                            start_frame: clip.start_frame,
+                            duration_frames: clip.duration_frames,
+                            targets: vec![track.id],
+                            settings,
+                        });
+                        clip.effect_stack.retain(|value| *value != kind);
+                    }
+                }
+            }
+        }
+        migrated = effects.len();
+        document.project.effects_track = Some(effects);
+        document
+            .project
+            .validate()
+            .map_err(<serde_json::Error as serde::de::Error>::custom)?;
+    }
+    Ok((document.project, repaired + migrated))
 }
 
 pub fn to_json(project: &Project) -> Result<String, serde_json::Error> {
@@ -96,6 +130,40 @@ mod tests {
             "linked_audio": true
         }]);
         value
+    }
+
+    #[test]
+    fn legacy_processing_migrates_to_timed_effects_and_keeps_source_operations() {
+        let mut value = effect_fixture();
+        value.as_object_mut().unwrap().remove("effects_track");
+        let clip = &mut value["tracks"][0]["clips"][0];
+        clip["start_frame"] = serde_json::json!(12);
+        clip["effect"] = serde_json::json!({"shader": {"builtin": "sepia"}, "amount": 0.6});
+        clip["effect_stack"] = serde_json::json!(["sepia", "reverse"]);
+        clip["playback"] = serde_json::json!("reverse");
+        let project = from_json(&value.to_string()).unwrap();
+        let clip = &project.tracks()[0].clips[0];
+        assert_eq!(
+            clip.effect_stack,
+            [crate::timeline::effects::EffectKind::Reverse]
+        );
+        assert!(clip.effect.is_none());
+        let [effect] = project.timed_effects() else {
+            panic!("expected one timed effect")
+        };
+        assert_eq!(
+            (
+                effect.start_frame,
+                effect.duration_frames,
+                effect.targets.as_slice()
+            ),
+            (12, 60, &[0][..])
+        );
+        assert_eq!(
+            effect.settings.kind(),
+            crate::timeline::effects::EffectKind::Sepia
+        );
+        assert_eq!(from_json(&to_json(&project).unwrap()).unwrap(), project);
     }
 
     #[test]

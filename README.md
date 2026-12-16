@@ -45,16 +45,16 @@ cargo run --locked
 2. **Build your timeline.** Drag a source from the bin onto a track. Drag a clip's edge to trim it, or move the playhead and press **S** to split the selected clip. V2 sits above V1, the base layer, and appears on top in the video. **Settings → Timeline** can show video tracks in ascending order without changing the composition.
 3. **Add a title.** Move the playhead over your footage and choose **Title**. Edit the text and style in the Inspector, then position it in the Program monitor.
 
-Use the left panel's **Media · Effects · Transitions** tabs to build your edit.
-The Effects gallery has searchable Video and Audio groups: click to apply to a
-selected clip, or drag onto a clip or its effects lane. Applied effects appear as
-ordered chips beneath the clip image; select a chip to configure or remove just
-that effect in the Inspector. Click the clip-name breadcrumb to return to base
-clip properties. Shader effects share one slot; picture processing keeps its fixed order.
+Use the left sidebar to browse **All Media**, **Videos**, **Images** or **Sounds**.
+Drag a processing effect from **Video Effects** or **Sound Effects** onto the
+**Effects** track. Move or trim the effect directly in the timeline, or select
+it to set its start, duration and target tracks in the Inspector. Speed, Reverse,
+Freeze Frame and Stabilization still apply directly to individual clips.
 
-Drag Fade, Dissolve or Slide from **Transitions** onto a video clip: the first half
-sets its incoming transition, the second half its outgoing one. Select an edge
-marker to edit duration/type/direction or remove it in the Inspector.
+Drag Fade, Dissolve or Slide from **Transitions** onto a video track's
+**Transitions** sub-lane, beside a cut between two videos. Drop just before the
+cut for an entry transition, just after for an exit, or add one on each side.
+Select a transition marker to edit or remove it in the Inspector.
 
 4. **Save and export.** Choose **File → Save** to keep an editable `.ocus` project. Choose **Export**, select a preset and destination, and render a file you can share.
 

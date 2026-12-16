@@ -1,7 +1,126 @@
-use super::{Clip, ClipContent, EffectShader, Playback, Track, TrackKind};
+use super::{
+    ChromaKey, Clip, ClipContent, ColorAdjust, Effect, EffectShader, Mask, Playback, Track,
+    TrackKind,
+};
 use crate::media::{Media, MediaKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimedEffect {
+    pub id: u64,
+    pub start_frame: u64,
+    pub duration_frames: u64,
+    pub targets: Vec<u64>,
+    pub settings: TimedEffectSettings,
+}
+
+impl TimedEffect {
+    pub fn active_at(&self, frame: u64, track_id: u64) -> bool {
+        frame >= self.start_frame
+            && frame - self.start_frame < self.duration_frames
+            && self.targets.contains(&track_id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimedEffectSettings {
+    Shader(Effect),
+    ChromaKey(ChromaKey),
+    ColorCorrection(ColorAdjust),
+    ColorLut(PathBuf),
+    Mask(Box<Mask>),
+    NoiseReduction,
+    Fades { in_frames: u64, out_frames: u64 },
+}
+
+impl TimedEffectSettings {
+    pub fn kind(&self) -> EffectKind {
+        match self {
+            Self::Shader(effect) => match &effect.shader {
+                EffectShader::Builtin(id) => EffectKind::ALL
+                    .into_iter()
+                    .find(|kind| kind.is_shader() && kind.id() == id)
+                    .unwrap_or(EffectKind::CustomShader),
+                EffectShader::File(_) => EffectKind::CustomShader,
+            },
+            Self::ChromaKey(_) => EffectKind::ChromaKey,
+            Self::ColorCorrection(_) => EffectKind::ColorCorrection,
+            Self::ColorLut(_) => EffectKind::ColorLut,
+            Self::Mask(_) => EffectKind::Mask,
+            Self::NoiseReduction => EffectKind::NoiseReduction,
+            Self::Fades { .. } => EffectKind::Fades,
+        }
+    }
+
+    pub fn accepts(&self, track: &Track) -> bool {
+        self.kind().targets_track(track)
+    }
+
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Shader(effect) => {
+                effect.valid()
+                    && match &effect.shader {
+                        EffectShader::Builtin(_) => self.kind() != EffectKind::CustomShader,
+                        EffectShader::File(path) => !path.as_os_str().is_empty(),
+                    }
+            }
+            Self::ChromaKey(key) => key.valid(),
+            Self::ColorCorrection(color) => color.valid(),
+            Self::ColorLut(path) => !path.as_os_str().is_empty(),
+            Self::Mask(mask) => mask.valid(),
+            Self::NoiseReduction | Self::Fades { .. } => true,
+        }
+    }
+
+    pub fn new(kind: EffectKind, path: Option<PathBuf>, fade: u64) -> Option<Self> {
+        Some(match kind {
+            _ if kind.is_shader() => Self::Shader(Effect {
+                shader: if kind == EffectKind::CustomShader {
+                    EffectShader::File(path?)
+                } else {
+                    EffectShader::Builtin(kind.id().into())
+                },
+                amount: 1.0,
+            }),
+            EffectKind::ChromaKey => Self::ChromaKey(ChromaKey::default()),
+            EffectKind::ColorCorrection => Self::ColorCorrection(ColorAdjust {
+                brightness: 0.0,
+                contrast: 1.1,
+                saturation: 1.15,
+            }),
+            EffectKind::ColorLut => Self::ColorLut(path?),
+            EffectKind::Mask => Self::Mask(Box::default()),
+            EffectKind::NoiseReduction => Self::NoiseReduction,
+            EffectKind::Fades => Self::Fades {
+                in_frames: fade,
+                out_frames: fade,
+            },
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn take_from_clip(kind: EffectKind, clip: &mut Clip) -> Option<Self> {
+        Some(match kind {
+            _ if kind.is_shader() => Self::Shader(clip.effect.take()?),
+            EffectKind::ChromaKey => Self::ChromaKey(clip.chroma_key.take()?),
+            EffectKind::ColorCorrection => Self::ColorCorrection(std::mem::take(&mut clip.color)),
+            EffectKind::ColorLut => Self::ColorLut(clip.lut.take()?),
+            EffectKind::Mask => Self::Mask(clip.mask.take()?),
+            EffectKind::NoiseReduction if std::mem::take(&mut clip.noise_reduction) => {
+                Self::NoiseReduction
+            }
+            EffectKind::Fades => Self::Fades {
+                in_frames: std::mem::take(&mut clip.fade_in_frames),
+                out_frames: std::mem::take(&mut clip.fade_out_frames),
+            },
+            _ => return None,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectCategory {
@@ -33,6 +152,23 @@ pub enum EffectKind {
 }
 
 impl EffectKind {
+    pub fn is_timed(self) -> bool {
+        !matches!(
+            self,
+            Self::Reverse | Self::Speed | Self::FreezeFrame | Self::Stabilization
+        )
+    }
+
+    pub fn targets_track(self, track: &Track) -> bool {
+        self.is_timed()
+            && !track.subtitles
+            && track.kind != TrackKind::Effects
+            && match self {
+                Self::NoiseReduction | Self::Fades => true,
+                _ => track.kind == TrackKind::Video,
+            }
+    }
+
     pub const ALL: [Self; 18] = [
         Self::Grayscale,
         Self::Sepia,

@@ -266,10 +266,12 @@ impl LaneClip {
         } else {
             self.start
         });
-        let left = if out { x - 17.0 } else { x + 1.0 };
+        let left = if out { x + 1.0 } else { x - 17.0 };
+        let row = geometry.lanes.iter().position(|area| *area == lane)?;
+        let band = geometry.transition_lane(row);
         (left >= geometry.left() && left + 16.0 <= geometry.right()).then_some(Rect {
             x: left,
-            y: lane.y + 20.0,
+            y: band.y + 2.0,
             width: 16.0,
             height: 14.0,
         })
@@ -290,6 +292,7 @@ impl Lane {
                 (TrackKind::Audio, false) => "Mute track",
                 (TrackKind::Video, true) => "Show track",
                 (TrackKind::Video, false) => "Hide track",
+                (TrackKind::Effects, _) => "Effects track",
             })
             .instance(self.track_id),
         ]
@@ -309,6 +312,7 @@ pub(super) fn lane_weight(kind: TrackKind, linked: bool) -> f32 {
         (TrackKind::Video, true) => 2.0,
         (TrackKind::Video, false) => 1.3,
         (TrackKind::Audio, _) => 1.0,
+        (TrackKind::Effects, _) => 1.0,
     }
 }
 
@@ -448,12 +452,12 @@ impl Geometry {
         (right - left >= 1.0).then_some((left, right))
     }
 
-    fn x(&self, frame: u64) -> f32 {
+    pub(super) fn x(&self, frame: u64) -> f32 {
         let offset = frame as f64 - self.start as f64;
         self.left + (offset * f64::from(self.width) / self.span as f64) as f32
     }
 
-    fn frame(&self, x: f32) -> u64 {
+    pub(super) fn frame(&self, x: f32) -> u64 {
         let progress = ((x - self.left) / self.width).clamp(0.0, 1.0);
         self.start
             .saturating_add((f64::from(progress) * self.span as f64).floor() as u64)
@@ -526,6 +530,15 @@ impl Geometry {
         self.lanes
             .iter()
             .position(|lane| point.y >= lane.y + 2.0 && point.y < lane.y + lane.height - 2.0)
+    }
+
+    pub(super) fn transition_lane(&self, row: usize) -> Rect {
+        let lane = self.lanes[row];
+        Rect {
+            y: lane.y + lane.height - self.strips[row] - 18.0,
+            height: 18.0,
+            ..lane
+        }
     }
 }
 
@@ -630,6 +643,85 @@ fn local(rect: Rect) -> Rect {
 }
 
 impl TimelineView {
+    fn timed_effects(&self) -> Vec<crate::timeline::effects::TimedEffect> {
+        let editor = self.state.editor.borrow();
+        let draft = self.state.trim_draft.get();
+        editor
+            .project()
+            .timed_effects()
+            .iter()
+            .map(|effect| {
+                if let Some(crate::project::Command::SetTimedEffect {
+                    id,
+                    effect: Some(draft),
+                }) = &draft
+                    && *id == effect.id
+                {
+                    draft.as_ref().clone()
+                } else {
+                    effect.clone()
+                }
+            })
+            .collect()
+    }
+
+    fn paint_effect_lane(&self, painter: &mut dyn Painter, geometry: &Geometry, lane: Rect) {
+        let effects = self.timed_effects();
+        if effects.is_empty() {
+            painter.fill_text(
+                Rect {
+                    x: geometry.left + 12.0,
+                    width: geometry.width - 24.0,
+                    ..lane
+                },
+                "Drag video or sound effects here",
+                muted(),
+                11.0,
+                TextAlign::Start,
+            );
+        }
+        let selected = self.state.selected_timed_effect.get();
+        let draw = |painter: &mut dyn Painter, effect: &crate::timeline::effects::TimedEffect| {
+            let Some((left, right)) = geometry.clipped_span(
+                geometry.x(effect.start_frame),
+                geometry.x(effect.start_frame.saturating_add(effect.duration_frames)),
+            ) else {
+                return;
+            };
+            let rect = Rect {
+                x: left,
+                y: lane.y + 3.0,
+                width: right - left,
+                height: lane.height - 6.0,
+            };
+            let active = selected == Some(effect.id);
+            painter.fill_rect(
+                rect,
+                TITLE.mix(panel(), if active { 0.45 } else { 0.7 }),
+                4.0,
+            );
+            painter.stroke_rect(
+                rect,
+                if active { accent() } else { TITLE },
+                if active { 2.0 } else { 1.0 },
+                4.0,
+            );
+            painter.fill_text(
+                Rect {
+                    x: rect.x + 6.0,
+                    width: (rect.width - 12.0).max(0.0),
+                    ..rect
+                },
+                &fit(effect.settings.kind().label(), rect.width - 12.0, 10.0),
+                text_color(),
+                10.0,
+                TextAlign::Start,
+            );
+        };
+        for effect in &effects {
+            draw(painter, effect);
+        }
+    }
     fn weights(&self) -> Vec<f32> {
         self.lanes
             .iter()
@@ -745,10 +837,10 @@ impl TimelineView {
     }
 
     fn paint_header(&self, painter: &mut dyn Painter, lane: &Lane, rect: Rect, strip: f32) {
-        let color = if lane.kind == TrackKind::Video {
-            VIDEO
-        } else {
-            AUDIO
+        let color = match lane.kind {
+            TrackKind::Video => VIDEO,
+            TrackKind::Audio => AUDIO,
+            TrackKind::Effects => TITLE,
         };
         let header = Rect {
             width: HEADER_WIDTH - 6.0,
@@ -796,7 +888,7 @@ impl TimelineView {
                 TextAlign::Start,
             );
         }
-        if picture.height >= 38.0 {
+        if picture.height >= 38.0 && lane.kind == TrackKind::Audio {
             painter.fill_text(
                 Rect {
                     x: header.x + 12.0,
@@ -1212,25 +1304,6 @@ impl TimelineView {
                 );
             }
         }
-        for out in [false, true] {
-            if let Some(marker) = clip.transition_marker(lane, geometry, out) {
-                let active = self
-                    .state
-                    .selected_detail
-                    .get()
-                    .is_some_and(|((_, id), detail)| {
-                        id == clip.clip_id && detail == ClipDetail::Transition(out)
-                    });
-                painter.fill_rect(marker, if active { accent() } else { STAGE }, 3.0);
-                painter.fill_text(
-                    marker,
-                    if out { "↗" } else { "↘" },
-                    text_color(),
-                    10.0,
-                    TextAlign::Center,
-                );
-            }
-        }
         let outline = if linked {
             let sound = Rect {
                 y: body.y + body.height,
@@ -1611,7 +1684,10 @@ impl Widget for TimelineView {
                     }
                 }
             }
-            if area.y < RULER_HEIGHT || area.y + 27.0 > rect.height {
+            if lane.kind == TrackKind::Effects
+                || area.y < RULER_HEIGHT
+                || area.y + 27.0 > rect.height
+            {
                 continue;
             }
             let id = lane.track_id;
@@ -1756,6 +1832,10 @@ impl Widget for TimelineView {
                 );
             }
             self.paint_header(painter, lane, *lane_rect, strip);
+            if lane.kind == TrackKind::Effects {
+                self.paint_effect_lane(painter, &geometry, *lane_rect);
+                continue;
+            }
             if lane.clips.is_empty() && lane_rect.height >= 20.0 {
                 painter.fill_text(
                     Rect {
@@ -1792,6 +1872,58 @@ impl Widget for TimelineView {
                             Color::rgba(10, 12, 15, 160),
                             4.0,
                         );
+                    }
+                }
+            }
+            if lane.kind == TrackKind::Video {
+                let row = geometry
+                    .lanes
+                    .iter()
+                    .position(|area| area == lane_rect)
+                    .unwrap();
+                let band = geometry.transition_lane(row);
+                let area = Rect {
+                    x: geometry.left,
+                    width: geometry.width,
+                    ..band
+                };
+                painter.fill_rect(area, Color::rgba(17, 19, 25, 210), 0.0);
+                painter.fill_rect(
+                    Rect {
+                        height: 1.0,
+                        ..area
+                    },
+                    TITLE.mix(panel(), 0.5),
+                    0.0,
+                );
+                painter.fill_text(
+                    Rect {
+                        x: band.x + 12.0,
+                        width: HEADER_WIDTH - 22.0,
+                        ..band
+                    },
+                    "Transitions",
+                    TITLE.mix(muted(), 0.35),
+                    9.0,
+                    TextAlign::Start,
+                );
+                for clip in &lane.clips {
+                    for out in [false, true] {
+                        if let Some(marker) = clip.transition_marker(*lane_rect, &geometry, out) {
+                            let active = self.state.selected_detail.get()
+                                == Some((
+                                    (lane.track_id, clip.clip_id),
+                                    ClipDetail::Transition(out),
+                                ));
+                            painter.fill_rect(marker, if active { accent() } else { STAGE }, 3.0);
+                            painter.fill_text(
+                                marker,
+                                if out { "↗" } else { "↘" },
+                                text_color(),
+                                10.0,
+                                TextAlign::Center,
+                            );
+                        }
                     }
                 }
             }
@@ -1941,6 +2073,37 @@ impl Widget for TimelineView {
                 }
                 return;
             }
+            if let Some(row) = geometry.clip_lane_at(position)
+                && removable[row].0 == crate::timeline::EFFECTS_TRACK_ID
+            {
+                let frame = geometry.frame_at(position.x);
+                let effect = state
+                    .editor
+                    .borrow()
+                    .project()
+                    .timed_effects()
+                    .iter()
+                    .rev()
+                    .find(|effect| {
+                        frame >= effect.start_frame as f64
+                            && frame
+                                < effect.start_frame.saturating_add(effect.duration_frames) as f64
+                    })
+                    .map(|effect| (effect.id, effect.start_frame, effect.duration_frames));
+                let gesture = if let Some((id, start, duration)) = effect {
+                    state.select_timed_effect(id);
+                    Gesture::TimedEffect {
+                        id,
+                        press_frame: geometry.frame(position.x),
+                        edge: trim_hit(position.x, geometry.x(start), geometry.x(start + duration)),
+                    }
+                } else {
+                    state.select_clip(None);
+                    Gesture::Idle
+                };
+                *state.gesture.borrow_mut() = gesture;
+                return;
+            }
             let window = Point {
                 x: rect.x + position.x,
                 y: rect.y + position.y,
@@ -2021,6 +2184,51 @@ impl Widget for TimelineView {
             let geometry = Geometry::new(local(rect), &weights, start, span, scroll);
             let gesture = state.gesture.borrow().clone();
             match gesture {
+                Gesture::TimedEffect {
+                    id,
+                    press_frame,
+                    edge,
+                } => {
+                    let effect = state
+                        .editor
+                        .borrow()
+                        .project()
+                        .timed_effects()
+                        .iter()
+                        .find(|effect| effect.id == id)
+                        .cloned();
+                    let Some(mut effect) = effect else { return };
+                    let previous = (effect.start_frame, effect.duration_frames);
+                    let frame = geometry.frame(position.x);
+                    let moved = |boundary: u64| {
+                        boundary
+                            .saturating_add(frame.saturating_sub(press_frame))
+                            .saturating_sub(press_frame.saturating_sub(frame))
+                    };
+                    let end = effect.start_frame + effect.duration_frames;
+                    match edge {
+                        Some(true) => {
+                            effect.start_frame = moved(effect.start_frame).min(end - 1);
+                            effect.duration_frames = end - effect.start_frame;
+                        }
+                        Some(false) => {
+                            effect.duration_frames =
+                                moved(end).saturating_sub(effect.start_frame).max(1)
+                        }
+                        None => {
+                            effect.start_frame =
+                                moved(effect.start_frame).min(u64::MAX - effect.duration_frames)
+                        }
+                    }
+                    state.trim_draft.set(
+                        (previous != (effect.start_frame, effect.duration_frames)).then(|| {
+                            crate::project::Command::SetTimedEffect {
+                                id,
+                                effect: Some(Box::new(effect)),
+                            }
+                        }),
+                    );
+                }
                 Gesture::Trim { anchor, left } => {
                     let editor = state.editor.borrow();
                     let frame = geometry.frame(position.x);
@@ -2117,7 +2325,7 @@ impl Widget for TimelineView {
         Some(Rc::new(move || {
             let gesture = std::mem::take(&mut *state.gesture.borrow_mut());
             match gesture {
-                Gesture::Trim { .. } => {
+                Gesture::Trim { .. } | Gesture::TimedEffect { .. } => {
                     if let Some(command) = state.trim_draft.peek() {
                         state.edit(command);
                     }

@@ -1,6 +1,7 @@
 use super::lut::{CompiledLut, Lut};
 use super::preview::{FrameImage, FrameSource, VideoLayers, blend};
 use crate::project::Project;
+use crate::timeline::effects::{TimedEffect, TimedEffectSettings};
 use crate::timeline::{
     ClipContent, ColorAdjust, Playback, SlideDirection, Title, TrackKind, Transform, Transition,
     TransitionKind,
@@ -87,6 +88,7 @@ pub(super) fn adjust_color(image: Arc<FrameImage>, color: ColorAdjust) -> Arc<Fr
 
 #[derive(Clone)]
 pub struct VisualPlan {
+    timed_effects: HashMap<u64, Arc<[TimedEffect]>>,
     transitions: HashMap<u64, Transition>,
     transitions_out: HashMap<u64, Transition>,
     tracks: Vec<Vec<VisualClip>>,
@@ -195,6 +197,25 @@ impl VisualPlan {
             })
             .collect();
         Self {
+            timed_effects: project
+                .tracks()
+                .iter()
+                .filter_map(|track| {
+                    let effects = project
+                        .timed_effects()
+                        .iter()
+                        .filter(|effect| effect.targets.contains(&track.id))
+                        .cloned()
+                        .collect::<Arc<[_]>>();
+                    (!effects.is_empty()).then(|| {
+                        track
+                            .clips
+                            .iter()
+                            .map(move |clip| (clip.id, effects.clone()))
+                    })
+                })
+                .flatten()
+                .collect(),
             transitions_out: project
                 .tracks()
                 .iter()
@@ -375,6 +396,14 @@ impl Compositor {
                                 / self.fps.0 as f32,
                         );
                         let image = apply_mask(image, source.mask);
+                        let image = apply_timed_effects(
+                            &self.plan,
+                            &mut self.luts,
+                            source.clip_id,
+                            position,
+                            self.fps,
+                            image,
+                        )?;
                         let transform = source.transform_at(position);
                         let opaque = transform.is_identity()
                             && image.width == self.width
@@ -458,7 +487,9 @@ impl Compositor {
         match clip {
             VisualClip::Media(source) => {
                 active.push(source.clip_id);
-                let position = position.min(
+                let timeline_position = position;
+                let position = position.clamp(
+                    source.start,
                     source
                         .start
                         .saturating_add(source.duration)
@@ -480,6 +511,14 @@ impl Compositor {
                         / self.fps.0 as f32,
                 );
                 let image = apply_mask(image, source.mask);
+                let image = apply_timed_effects(
+                    &self.plan,
+                    &mut self.luts,
+                    source.clip_id,
+                    timeline_position,
+                    self.fps,
+                    image,
+                )?;
                 let transform = source.transform_at(position);
                 if !transform.is_identity() {
                     draw_transformed(pixels, self.width, self.height, &image, transform);
@@ -540,46 +579,75 @@ impl Compositor {
                     .plan
                     .transition_at(clip, position)
                     .map(|(transition, t, out)| (transition.clone(), t, out));
-                let previous = transition
-                    .as_ref()
-                    .filter(|(_, _, out)| !out)
-                    .and_then(|_| {
-                        track.iter().find(|other| {
+                let partner = transition.as_ref().and_then(|(transition, _, out)| {
+                    track
+                        .iter()
+                        .find(|other| {
                             let (_, other_start, other_duration) = other.timing();
-                            other_start.checked_add(other_duration) == Some(start)
-                        })
-                    })
-                    .cloned()
-                    .map(|mut previous| {
-                        if let VisualClip::Media(source) = &mut previous {
-                            let handle =
-                                duration.min(transition.as_ref().unwrap().0.duration_frames);
-                            let handle = if source.playback == Playback::Reverse {
-                                let handle = handle.min(source.source_start);
-                                source.source_start -= handle;
-                                handle
+                            if *out {
+                                start.checked_add(duration) == Some(other_start)
                             } else {
-                                handle
-                            };
-                            source.duration = source.duration.saturating_add(handle);
-                        }
-                        previous
-                    });
-                Some((clip.clone(), transition, previous))
+                                other_start.checked_add(other_duration) == Some(start)
+                            }
+                        })
+                        .cloned()
+                        .map(|mut partner| {
+                            if !out && let VisualClip::Media(source) = &mut partner {
+                                let handle = duration.min(transition.duration_frames);
+                                let handle = if source.playback == Playback::Reverse {
+                                    let handle = handle.min(source.source_start);
+                                    source.source_start -= handle;
+                                    handle
+                                } else {
+                                    handle
+                                };
+                                source.duration = source.duration.saturating_add(handle);
+                            }
+                            partner
+                        })
+                });
+                Some((clip.clone(), transition, partner))
             })
             .collect();
-        for (clip, transition, previous) in clips {
+        for (clip, transition, partner) in clips {
             let Some((transition, progress, out)) = transition else {
                 self.draw_clip(&clip, position, &mut pixels, &mut active, cancelled)?;
                 continue;
             };
             let mut incoming = pixels.clone();
-            let dip_through_black =
-                !out && transition.kind == TransitionKind::Fade && previous.is_some();
-            if let Some(previous) = previous {
-                self.draw_clip(&previous, position, &mut pixels, &mut active, cancelled)?;
+            let dip_through_black = transition.kind == TransitionKind::Fade && partner.is_some();
+            let other_side = partner.as_ref().and_then(|partner| {
+                let (id, ..) = partner.timing();
+                (if out {
+                    &self.plan.transitions
+                } else {
+                    &self.plan.transitions_out
+                })
+                .get(&id)
+            });
+            let paired = other_side.is_some_and(|other| {
+                other.kind == transition.kind && transition.kind != TransitionKind::Slide
+            });
+            // Only transitions with a shared midpoint can span the cut. Otherwise the
+            // exit completes the handoff and the entry must not bring the old clip back.
+            if other_side.is_some() && !paired && !out {
+                self.draw_clip(&clip, position, &mut pixels, &mut active, cancelled)?;
+                continue;
             }
-            let t = if out { 1.0 - progress } else { progress };
+            if let Some(partner) = partner {
+                self.draw_clip(&partner, position, &mut pixels, &mut active, cancelled)?;
+            }
+            let t = if paired {
+                if out {
+                    1.0 - progress * 0.5
+                } else {
+                    0.5 + progress * 0.5
+                }
+            } else if out {
+                1.0 - progress
+            } else {
+                progress
+            };
             let distance = 1.0 - t;
             let (dx, dy) = match transition.direction {
                 SlideDirection::Left => (-((distance * f64::from(self.width)).round() as i64), 0),
@@ -853,11 +921,55 @@ pub(super) fn apply_lut(
     let Some(path) = &source.lut else {
         return Ok(image);
     };
+    apply_lut_path(cache, path, image)
+}
+
+fn apply_lut_path(
+    cache: &mut HashMap<std::path::PathBuf, CompiledLut>,
+    path: &std::path::Path,
+    image: Arc<FrameImage>,
+) -> Result<Arc<FrameImage>, String> {
     if !cache.contains_key(path) {
         let lut = Lut::load(path)?.compile();
-        cache.insert(path.clone(), lut);
+        cache.insert(path.to_owned(), lut);
     }
     Ok(cache[path].apply(image))
+}
+
+fn apply_timed_effects(
+    plan: &VisualPlan,
+    luts: &mut HashMap<std::path::PathBuf, CompiledLut>,
+    clip_id: u64,
+    position: u64,
+    fps: (u32, u32),
+    mut image: Arc<FrameImage>,
+) -> Result<Arc<FrameImage>, String> {
+    for effect in plan
+        .timed_effects
+        .get(&clip_id)
+        .into_iter()
+        .flat_map(|effects| effects.iter())
+    {
+        let Some(elapsed) = position
+            .checked_sub(effect.start_frame)
+            .filter(|elapsed| *elapsed < effect.duration_frames)
+        else {
+            continue;
+        };
+        image = match &effect.settings {
+            TimedEffectSettings::Shader(shader) => super::effects::apply(
+                Some(shader),
+                image,
+                elapsed as f32 * fps.1 as f32 / fps.0 as f32,
+            ),
+            TimedEffectSettings::ChromaKey(key) => apply_chroma_key(image, Some(*key)),
+            TimedEffectSettings::ColorCorrection(color) => adjust_color(image, *color),
+            TimedEffectSettings::ColorLut(path) => apply_lut_path(luts, path, image)?,
+            TimedEffectSettings::Mask(mask) => apply_mask(image, Some(**mask)),
+            _ => image,
+        };
+    }
+    Ok(image)
 }
 
 fn copy_shifted(source: &[u8], dest: &mut [u8], width: u32, height: u32, dx: i64, dy: i64) {
@@ -1120,6 +1232,7 @@ mod tests {
             };
             title.apply_template(animation);
             let plan = VisualPlan {
+                timed_effects: HashMap::new(),
                 tracks: vec![vec![VisualClip::Title {
                     clip_id: 1,
                     start: 0,
@@ -1263,6 +1376,7 @@ mod tests {
             Some(TransitionKind::Slide),
         ] {
             let plan = VisualPlan {
+                timed_effects: HashMap::new(),
                 transitions_out: HashMap::new(),
                 resolution: (4, 2),
                 transitions: transition
@@ -1348,6 +1462,7 @@ mod tests {
             assert!(image.pixels[(16 * 32 + 16) * 4] > 100);
             let fitted = image;
             let plan = VisualPlan {
+                timed_effects: HashMap::new(),
                 tracks: vec![vec![VisualClip::Media(source.clone())]],
                 resolution: (32, 32),
                 transitions: HashMap::new(),
@@ -1499,6 +1614,7 @@ mod tests {
                         assert!(expected.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 0));
                         for transition in [false, true] {
                             let plan = VisualPlan {
+                                timed_effects: HashMap::new(),
                                 resolution: (32, 32),
                                 tracks: vec![vec![VisualClip::Media(source.clone())]],
                                 transitions_out: HashMap::new(),
@@ -1594,6 +1710,7 @@ mod tests {
         tga.extend([200, 150, 100, 255].repeat(4));
         std::fs::write(&path, tga).unwrap();
         let plan = |color| VisualPlan {
+            timed_effects: HashMap::new(),
             resolution: (2, 2),
             transitions: HashMap::new(),
             transitions_out: HashMap::new(),
@@ -1635,6 +1752,41 @@ mod tests {
         .unwrap();
         assert_ne!(raw.pixels, grey.pixels);
         assert_eq!(grey.pixels, [143, 143, 143, 255].repeat(4));
+        let mut targeted = plan(ColorAdjust::default());
+        let mut unmodified = targeted.tracks[0][0].clone();
+        if let VisualClip::Media(source) = &mut unmodified {
+            source.clip_id = 2;
+            source.start = 15;
+            source.duration = 2;
+        }
+        targeted.tracks.push(vec![unmodified]);
+        targeted.timed_effects.insert(
+            1,
+            Arc::new([TimedEffect {
+                id: 0,
+                start_frame: 10,
+                duration_frames: 10,
+                targets: vec![0],
+                settings: TimedEffectSettings::ColorCorrection(ColorAdjust {
+                    saturation: 0.0,
+                    ..ColorAdjust::default()
+                }),
+            }]),
+        );
+        let mut scoped = Compositor::new(targeted, 2, 2, (30, 1));
+        for (frame, expected) in [
+            (9, &raw.pixels),
+            (10, &grey.pixels),
+            (14, &grey.pixels),
+            (15, &raw.pixels),
+            (17, &grey.pixels),
+            (20, &raw.pixels),
+        ] {
+            assert_eq!(
+                &scoped.frame(frame, &cancelled).unwrap().unwrap().pixels,
+                expected
+            );
+        }
         for kind in [
             TransitionKind::Fade,
             TransitionKind::Dissolve,
@@ -1703,6 +1855,7 @@ mod tests {
         );
         assert_ne!(adjust_color(lut.apply(image), color).pixels, expected);
         let plan = VisualPlan {
+            timed_effects: HashMap::new(),
             resolution: (2, 2),
             transitions: HashMap::new(),
             transitions_out: HashMap::new(),
@@ -1848,6 +2001,7 @@ mod tests {
             invert(adjust_color(lut.apply(image), source.color)).pixels
         );
         let plan = VisualPlan {
+            timed_effects: HashMap::new(),
             resolution: (2, 2),
             tracks: vec![vec![VisualClip::Media(source.clone())]],
             transitions: HashMap::new(),
@@ -1899,6 +2053,7 @@ mod tests {
                 fs::write(&baked_path, baked).unwrap();
                 baked_source.path = baked_path;
                 let baked_plan = VisualPlan {
+                    timed_effects: HashMap::new(),
                     tracks: vec![vec![VisualClip::Media(baked_source)]],
                     ..compositor.plan.clone()
                 };
@@ -2042,6 +2197,7 @@ mod tests {
             ],
         };
         let plan = VisualPlan {
+            timed_effects: HashMap::new(),
             resolution: (4, 2),
             tracks: vec![vec![VisualClip::Media(source)]],
             transitions: HashMap::new(),
@@ -2464,6 +2620,7 @@ mod tests {
                     let mut upper = upper.clone();
                     upper.transform = transform;
                     let plan = VisualPlan {
+                        timed_effects: HashMap::new(),
                         transitions_out: HashMap::new(),
                         tracks: vec![
                             vec![VisualClip::Media(lower.clone())],
@@ -2553,6 +2710,7 @@ mod tests {
                 direction: Default::default(),
             };
             let plan = VisualPlan {
+                timed_effects: HashMap::new(),
                 resolution: (4, 2),
                 transitions: if transition == Some(false) {
                     HashMap::from([(1, effect.clone())])
@@ -2617,6 +2775,7 @@ mod tests {
             transform: Transform::default(),
         };
         let plan = VisualPlan {
+            timed_effects: HashMap::new(),
             resolution: (2, 2),
             transitions: HashMap::new(),
             transitions_out: HashMap::new(),
@@ -2738,6 +2897,7 @@ mod tests {
                     ] {
                         for alpha in [0, 128, 255] {
                             let mut plan = VisualPlan {
+                                timed_effects: HashMap::new(),
                                 transitions: HashMap::new(),
                                 transitions_out: HashMap::new(),
                                 tracks: if lower {
@@ -2827,8 +2987,79 @@ mod tests {
             direction: SlideDirection::Right,
             duration_frames: u64::MAX,
         };
+        for (entry, exit, expected) in [
+            (true, false, [[240, 0, 0, 255], [120, 0, 120, 255]]),
+            (false, true, [[120, 0, 120, 255], [0, 0, 240, 255]]),
+            (true, true, [[180, 0, 60, 255], [60, 0, 180, 255]]),
+        ] {
+            let cut_transition = Transition {
+                duration_frames: 1,
+                ..transition.clone()
+            };
+            let plan = VisualPlan {
+                timed_effects: HashMap::new(),
+                transitions: if entry {
+                    HashMap::from([(2, cut_transition.clone())])
+                } else {
+                    HashMap::new()
+                },
+                transitions_out: if exit {
+                    HashMap::from([(1, cut_transition)])
+                } else {
+                    HashMap::new()
+                },
+                tracks: vec![vec![
+                    source(1, [240, 0, 0, 255], 0, 5),
+                    source(2, [0, 0, 240, 255], 5, 5),
+                ]],
+                resolution: (4, 4),
+            };
+            let mut compositor = Compositor::new(plan, 4, 4, (30, 1));
+            for (position, expected) in (4..=5).zip(expected) {
+                let frame = compositor.frame(position, &cancelled).unwrap().unwrap();
+                assert_eq!(&frame.pixels[..4], &expected, "entry={entry} exit={exit}");
+            }
+        }
+        let plan = VisualPlan {
+            timed_effects: HashMap::new(),
+            transitions: HashMap::from([(
+                2,
+                Transition {
+                    kind: TransitionKind::Fade,
+                    duration_frames: 15,
+                    ..transition.clone()
+                },
+            )]),
+            transitions_out: HashMap::from([(
+                1,
+                Transition {
+                    duration_frames: 15,
+                    ..transition.clone()
+                },
+            )]),
+            tracks: vec![vec![
+                source(1, [240, 0, 0, 255], 0, 90),
+                source(2, [0, 240, 0, 255], 90, 90),
+            ]],
+            resolution: (4, 4),
+        };
+        let mut compositor = Compositor::new(plan, 4, 4, (30, 1));
+        for (position, expected) in [
+            (88, [30, 210, 0, 255]),
+            (89, [15, 225, 0, 255]),
+            (90, [0, 240, 0, 255]),
+            (91, [0, 240, 0, 255]),
+        ] {
+            let frame = compositor.frame(position, &cancelled).unwrap().unwrap();
+            assert_eq!(
+                &frame.pixels[..4],
+                &expected,
+                "mixed cut at frame {position}"
+            );
+        }
         for duration in [1, 2, 3, 4] {
             let plan = VisualPlan {
+                timed_effects: HashMap::new(),
                 transitions: HashMap::from([(2, transition.clone())]),
                 transitions_out: HashMap::from([(2, transition.clone())]),
                 tracks: vec![vec![source(2, [0, 0, 240, 255], 0, duration)]],
@@ -2997,6 +3228,7 @@ mod tests {
         tga.extend([0, 0, 0, 255].repeat(8));
         fs::write(&still, tga).unwrap();
         let plan = VisualPlan {
+            timed_effects: HashMap::new(),
             transitions_out: HashMap::new(),
             resolution: (4, 2),
             transitions: HashMap::from([(
@@ -3395,6 +3627,7 @@ mod tests {
             },
         );
         let plan = VisualPlan {
+            timed_effects: HashMap::new(),
             transitions_out: HashMap::new(),
             resolution: (4, 2),
             transitions: HashMap::from([(
@@ -3465,6 +3698,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         for alpha in [0, 128] {
             let overlay_plan = VisualPlan {
+                timed_effects: HashMap::new(),
                 transitions_out: HashMap::new(),
                 resolution: (4, 2),
                 transitions: HashMap::from([(
@@ -3516,6 +3750,7 @@ mod tests {
                 TransitionKind::Slide,
             ] {
                 let mut plan = VisualPlan {
+                    timed_effects: HashMap::new(),
                     transitions_out: HashMap::new(),
                     resolution: (4, 2),
                     transitions: HashMap::from([(
@@ -3592,6 +3827,7 @@ mod tests {
             }
         }
         let plan = VisualPlan {
+            timed_effects: HashMap::new(),
             transitions_out: HashMap::new(),
             resolution: (4, 2),
             transitions: HashMap::from([(
@@ -3653,6 +3889,7 @@ mod tests {
                 .success()
         );
         let plan = VisualPlan {
+            timed_effects: HashMap::new(),
             transitions_out: HashMap::new(),
             transitions: HashMap::new(),
             resolution: (1920, 1080),
@@ -3712,6 +3949,7 @@ mod tests {
             );
             let frames = 10 * u64::from(fps.0 / fps.1);
             let plan = VisualPlan {
+                timed_effects: HashMap::new(),
                 transitions_out: HashMap::new(),
                 transitions: HashMap::new(),
                 resolution: (1920, 1080),
@@ -3903,6 +4141,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         for (tracks, decoded) in scenarios {
             let mut plan = VisualPlan {
+                timed_effects: HashMap::new(),
                 transitions_out: HashMap::new(),
                 transitions: HashMap::new(),
                 tracks,
@@ -3934,6 +4173,7 @@ mod tests {
             assert!(compositor.frame(3, &cancelled).unwrap().is_none());
         }
         let plan = VisualPlan {
+            timed_effects: HashMap::new(),
             transitions_out: HashMap::new(),
             transitions: HashMap::new(),
             tracks: vec![
@@ -4076,6 +4316,7 @@ mod tests {
             },
         };
         let plan = VisualPlan {
+            timed_effects: HashMap::new(),
             transitions_out: HashMap::new(),
             transitions: HashMap::new(),
             tracks: vec![
@@ -4162,6 +4403,7 @@ mod tests {
         };
         assert!(leftmost_green(&moved.pixels) > leftmost_green(&image.pixels));
         let behind = VisualPlan {
+            timed_effects: HashMap::new(),
             transitions_out: HashMap::new(),
             transitions: HashMap::new(),
             tracks: vec![vec![title], vec![source(2, blue.clone())]],

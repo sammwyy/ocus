@@ -795,16 +795,33 @@ mod tests {
                 output_size.1,
                 (30, 1),
             )
-            .frame(20, &cancelled)
+            .frame(21, &cancelled)
             .unwrap()
             .unwrap()
         };
+        let previous = Clip {
+            id: 2,
+            duration_frames: 1,
+            stabilization: None,
+            effect_stack: Vec::new(),
+            ..editor.project().tracks()[0].clips[0].clone()
+        };
+        assert!(editor.apply(Command::Move {
+            track_id: 0,
+            target_track_id: 0,
+            clip_id: 1,
+            to_frame: 1
+        }));
+        assert!(editor.apply(Command::InsertClip {
+            track_id: 0,
+            clip: Box::new(previous)
+        }));
         let normal = render(&editor);
         assert!(editor.apply(Command::SetTransition {
             track_id: 0,
             clip_id: 1,
             transition: Some(Transition {
-                kind: TransitionKind::Dissolve,
+                kind: TransitionKind::Fade,
                 duration_frames: 30,
                 direction: Default::default()
             })
@@ -819,7 +836,7 @@ mod tests {
         {
             for channel in 0..3 {
                 assert!(
-                    (f64::from(transition[channel]) - f64::from(normal[channel]) * 21.0 / 31.0)
+                    (f64::from(transition[channel]) - f64::from(normal[channel]) * 11.0 / 31.0)
                         .abs()
                         <= 1.0
                 );

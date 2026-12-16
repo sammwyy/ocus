@@ -874,6 +874,12 @@ impl UiState {
         self.update_settings(settings);
     }
 
+    pub fn toggle_library_sidebar(&self) {
+        let mut settings = self.settings.peek();
+        settings.library_sidebar_collapsed = !settings.library_sidebar_collapsed;
+        self.update_settings(settings);
+    }
+
     pub fn toggle_video_track_order(&self) {
         self.cancel_drag();
         let mut settings = self.settings.peek();

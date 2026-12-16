@@ -3062,17 +3062,41 @@ fn library_sidebar(state: &UiState, compact: bool) -> BoxedWidget {
     let separator = || Box::new(Flex::row().height(1.0).background(border())) as BoxedWidget;
     let tab = state.library_tab.get();
     let inspector = compact && state.sidebar.get() == Sidebar::Inspector;
+    let collapsed = state.settings.get().library_sidebar_collapsed;
+    let mut header = Flex::row().align(Align::Center);
+    if !collapsed {
+        header = header
+            .child(Box::new(Flex::row().padding_xy(6.0, 0.0).child(heading(
+                "Media",
+                muted(),
+                11.0,
+            ))))
+            .child(spacer());
+    }
+    let header = header.child(sized_icon_button(
+        if collapsed {
+            Glyph::ChevronRight
+        } else {
+            Glyph::ChevronLeft
+        },
+        Help::new(if collapsed {
+            "Expand library sidebar"
+        } else {
+            "Collapse library sidebar"
+        }),
+        28.0,
+        true,
+        false,
+        state,
+        UiState::toggle_library_sidebar,
+    ));
     let mut rail = Flex::column()
-        .width(132.0)
+        .width(if collapsed { 46.0 } else { 132.0 })
         .padding(8.0)
         .gap(4.0)
         .background(panel())
         .corner_radius(10.0)
-        .child(Box::new(Flex::row().padding_xy(6.0, 4.0).child(heading(
-            "Media",
-            muted(),
-            11.0,
-        ))));
+        .child(Box::new(header));
     for (label, icon, filter) in [
         ("All Media", Glyph::Folder, MediaFilter::All),
         ("Videos", Glyph::Film, MediaFilter::Video),
@@ -3080,6 +3104,7 @@ fn library_sidebar(state: &UiState, compact: bool) -> BoxedWidget {
         ("Sounds", Glyph::Music, MediaFilter::Audio),
     ] {
         rail = rail.child(library_navigation(
+            collapsed,
             label,
             icon,
             !inspector && tab == LibraryTab::Media && state.media_filter.get() == filter,
@@ -3091,13 +3116,14 @@ fn library_sidebar(state: &UiState, compact: bool) -> BoxedWidget {
             },
         ));
     }
-    rail =
-        rail.child(separator())
-            .child(Box::new(Flex::row().padding_xy(6.0, 4.0).child(heading(
-                "Effects",
-                muted(),
-                11.0,
-            ))));
+    rail = rail.child(separator());
+    if !collapsed {
+        rail = rail.child(Box::new(Flex::row().padding_xy(6.0, 4.0).child(heading(
+            "Effects",
+            muted(),
+            11.0,
+        ))));
+    }
     for (label, icon, value, sidebar) in [
         (
             "Video Effects",
@@ -3119,6 +3145,7 @@ fn library_sidebar(state: &UiState, compact: bool) -> BoxedWidget {
         ),
     ] {
         rail = rail.child(library_navigation(
+            collapsed,
             label,
             icon,
             !inspector && tab == value,
@@ -3131,6 +3158,7 @@ fn library_sidebar(state: &UiState, compact: bool) -> BoxedWidget {
     }
     if compact {
         rail = rail.child(separator()).child(library_navigation(
+            collapsed,
             "Inspector",
             Glyph::List,
             inspector,
@@ -3142,34 +3170,43 @@ fn library_sidebar(state: &UiState, compact: bool) -> BoxedWidget {
 }
 
 fn library_navigation(
-    label: &str,
+    collapsed: bool,
+    label: &'static str,
     icon: Glyph,
     active: bool,
     state: &UiState,
     operation: impl Fn(&UiState) + 'static,
 ) -> BoxedWidget {
-    let state = state.clone();
-    Box::new(
-        RawButton::new(
-            Style::default()
-                .flex_row()
-                .align(Align::Center)
-                .padding_all(6.0)
-                .gap(7.0)
-                .height(29.0),
-            move || operation(&state),
-        )
-        .background(if active { surface_hover() } else { panel() })
-        .corner_radius(6.0)
-        .hover_style(StateStyle::new().background(surface_hover()))
-        .focus_style(StateStyle::new().outline(accent(), 2.0))
-        .child(glyph(icon, if active { accent() } else { muted() }, 15.0))
-        .child(text(
+    let on_press = state.clone();
+    let mut button = RawButton::new(
+        Style::default()
+            .flex_row()
+            .align(Align::Center)
+            .justify(if collapsed {
+                Justify::Center
+            } else {
+                Justify::Start
+            })
+            .padding_all(6.0)
+            .gap(7.0)
+            .height(29.0),
+        move || operation(&on_press),
+    )
+    .background(if active { surface_hover() } else { panel() })
+    .corner_radius(6.0)
+    .hover_style(StateStyle::new().background(surface_hover()))
+    .focus_style(StateStyle::new().outline(accent(), 2.0))
+    .child(glyph(icon, if active { accent() } else { muted() }, 15.0));
+    if collapsed {
+        with_help(Box::new(button), Help::new(label).instance(1), state)
+    } else {
+        button = button.child(text(
             label,
             if active { text_color() } else { muted() },
             11.0,
-        )),
-    )
+        ));
+        Box::new(button)
+    }
 }
 
 fn library_panel(state: &UiState, project: &Project, width: f32, busy: bool) -> BoxedWidget {
@@ -7958,6 +7995,47 @@ mod tests {
         );
         assert!(selected_clip(&state).unwrap().1.effect_stack.is_empty());
         assert_eq!(state.editor.borrow().project(), &before);
+    }
+
+    #[test]
+    fn library_sidebar_toggle_keeps_compact_navigation_available() {
+        let state = UiState::new();
+        state
+            .settings
+            .update(|settings| settings.library_sidebar_collapsed = false);
+        let draw = |width| {
+            let mut painter = TestPainter::default();
+            let scene = creamui::reactive::with_context_scope(|| {
+                creamui::reactive::provide_context(creamui::ThemeProvider::new(
+                    creamui::Theme::dark(),
+                ));
+                let sidebar = library_sidebar(&state, true);
+                assert_eq!(sidebar.style().layout.size.width, Dimension::Length(width));
+                Renderer::new().render(
+                    sidebar,
+                    Size {
+                        width,
+                        height: 360.0,
+                    },
+                    &mut painter,
+                )
+            });
+            (scene, painter)
+        };
+        let (scene, expanded) = draw(132.0);
+        assert!(expanded.labels.iter().any(|label| label == "Inspector"));
+        scene.hit_test(Point { x: 110.0, y: 22.0 }).unwrap()();
+        assert!(state.settings.peek().library_sidebar_collapsed);
+
+        let (scene, collapsed) = draw(46.0);
+        assert!(collapsed.labels.is_empty());
+        scene.hit_test(Point { x: 23.0, y: 285.0 }).unwrap()();
+        assert!(state.sidebar.peek() == Sidebar::Inspector);
+        scene.hit_test(Point { x: 23.0, y: 55.0 }).unwrap()();
+        assert!(state.sidebar.peek() == Sidebar::Media);
+        scene.hit_test(Point { x: 23.0, y: 22.0 }).unwrap()();
+        assert!(!state.settings.peek().library_sidebar_collapsed);
+        assert!(!state.dirty.peek());
     }
 
     #[test]

@@ -46,6 +46,7 @@ cargo run --locked
 3. **Add a title.** Move the playhead over your footage and choose **Title**. Edit the text and style in the Inspector, then position it in the Program monitor.
 
 Use the left sidebar to browse **All Media**, **Videos**, **Images** or **Sounds**.
+Use the chevron at the top to switch between labels and icons only. Ocus remembers your choice.
 Drag a processing effect from **Video Effects** or **Sound Effects** onto the
 **Effects** track. Move or trim the effect directly in the timeline, or select
 it to set its start, duration and target tracks in the Inspector. Speed, Reverse,

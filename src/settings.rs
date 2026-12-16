@@ -32,6 +32,7 @@ pub(crate) struct Settings {
     pub last_export_directory: Option<PathBuf>,
     pub hardware_acceleration: bool,
     pub video_track_order: VideoTrackOrder,
+    pub library_sidebar_collapsed: bool,
 }
 
 impl Default for Settings {
@@ -43,6 +44,7 @@ impl Default for Settings {
             last_export_directory: None,
             hardware_acceleration: true,
             video_track_order: VideoTrackOrder::default(),
+            library_sidebar_collapsed: false,
         }
     }
 }
@@ -222,6 +224,20 @@ mod tests {
         assert_eq!(settings.last_export_directory, None);
         assert_eq!(settings.theme, ThemeMode::Dark);
         assert!(settings.hardware_acceleration);
+    }
+
+    #[test]
+    fn library_sidebar_defaults_to_expanded_and_saves_collapsed_state() {
+        let old = toml::from_str::<Settings>("theme = 'dark'").unwrap();
+        assert!(!old.library_sidebar_collapsed);
+        let settings = Settings {
+            library_sidebar_collapsed: true,
+            ..old
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
     }
 
     #[test]

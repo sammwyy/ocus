@@ -125,10 +125,12 @@ extracts bounded waveform peaks on a worker. The timeline and Source monitor
 share the project's transient, per-source peak cache. The UI transfers decoded
 frames to textures on CreamUI's own GPU device and presents them through its
 viewport. `media/composite.rs` decodes active video and still-image clips with
-bounded frame storage and alpha-composites video tracks in timeline order:
-V1 is the base and lower rows appear above it. It draws styled titles in their
-own track's Z order with the same markup parser and font shaping in preview
-and export; gaps show black. `export.rs` encodes MP4, Matroska or WebM using
+bounded frame storage and alpha-composites video tracks in project order:
+V1 is the base and higher-numbered video tracks appear above it. The timeline
+shows the highest-Z track at the top by default; the user can reverse the
+video rows without changing project or compositing order. The compositor draws
+styled titles in their own track's Z order with the same markup parser and
+font shaping in preview and export; gaps show black. `export.rs` encodes MP4, Matroska or WebM using
 the configured compatible H.264, HEVC or VP9 codec; it mixes sound from audio
 tracks and linked video sound through the bounded stereo queue used by preview
 playback, and encodes AAC or Opus. GIF uses the same compositor with

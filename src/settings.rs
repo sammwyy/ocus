@@ -14,6 +14,14 @@ pub(crate) enum ThemeMode {
     Midnight,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum VideoTrackOrder {
+    #[default]
+    Descending,
+    Ascending,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
@@ -23,6 +31,7 @@ pub(crate) struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_export_directory: Option<PathBuf>,
     pub hardware_acceleration: bool,
+    pub video_track_order: VideoTrackOrder,
 }
 
 impl Default for Settings {
@@ -33,6 +42,7 @@ impl Default for Settings {
             accent: None,
             last_export_directory: None,
             hardware_acceleration: true,
+            video_track_order: VideoTrackOrder::default(),
         }
     }
 }
@@ -120,6 +130,20 @@ pub(crate) fn save(path: &Path, settings: &Settings) -> Result<(), Box<dyn std::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_track_order_defaults_to_descending_and_persists_ascending() {
+        let defaults: Settings = toml::from_str("use_proxies = false").unwrap();
+        assert_eq!(defaults.video_track_order, VideoTrackOrder::Descending);
+        let settings = Settings {
+            video_track_order: VideoTrackOrder::Ascending,
+            ..defaults
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+    }
 
     #[test]
     fn proxies_default_on_and_preference_round_trips() {

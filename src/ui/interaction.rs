@@ -8,8 +8,9 @@ use super::edits::{self, ClipRef, CopiedClip};
 use super::state::{PlaybackMonitor, SettingsPage, ZOOM_SECONDS};
 use super::timeline_view::{Geometry, Ghost, lane_weight};
 use crate::media::MediaKind;
-use crate::project::Command;
 use crate::project::interchange::Format;
+use crate::project::{Command, Project};
+use crate::settings::VideoTrackOrder;
 use crate::timeline::effects::{EffectCategory, EffectKind, compatible};
 use crate::timeline::{
     ClipContent, Playback, SlideDirection, TrackKind, Transition, TransitionKind,
@@ -1020,30 +1021,55 @@ impl UiState {
         self.marquee.set(None);
     }
 
-    fn timeline_geometry(&self) -> Geometry {
-        let weights: Vec<_> = self
-            .editor
-            .borrow()
-            .project()
-            .tracks()
+    pub(super) fn timeline_track_order(&self, project: &Project) -> Vec<usize> {
+        let tracks = project.tracks();
+        let mut rows: Vec<_> = (0..tracks.len()).collect();
+        if self.settings.get().video_track_order == VideoTrackOrder::Descending {
+            let video_rows =
+                (0..tracks.len()).filter(|&index| tracks[index].kind == TrackKind::Video);
+            for (row, index) in video_rows.clone().zip(video_rows.rev()) {
+                rows[row] = index;
+            }
+        }
+        rows
+    }
+
+    pub(super) fn timeline_geometry(&self, project: &Project) -> (Geometry, Vec<usize>) {
+        let order = self.timeline_track_order(project);
+        let weights: Vec<_> = order
             .iter()
+            .map(|&index| &project.tracks()[index])
             .map(|track| lane_weight(track.kind, track.clips.iter().any(|clip| clip.linked_audio)))
             .collect();
-        Geometry::new(
+        let geometry = Geometry::new(
             self.timeline_rect.get(),
             &weights,
             self.timeline_start.peek(),
             self.visible_frames(),
             self.track_scroll.peek(),
-        )
+        );
+        (geometry, order)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_lane_center(&self, track_id: u64) -> f32 {
+        let editor = self.editor.borrow();
+        let project = editor.project();
+        let (geometry, order) = self.timeline_geometry(project);
+        let row = order
+            .iter()
+            .position(|&i| project.tracks()[i].id == track_id)
+            .unwrap();
+        let lane = geometry.lane_rect(row);
+        lane.y + lane.height / 2.0
     }
 
     /// What releasing the current drag would do.
     pub(super) fn drop_plan(&self) -> Option<DropPlan> {
         let drag = self.drag.peek()?;
-        let geometry = self.timeline_geometry();
         let editor = self.editor.borrow();
         let project = editor.project();
+        let (geometry, order) = self.timeline_geometry(project);
         let tolerance = (SNAP_PIXELS / geometry.pixels_per_frame()).round() as i64;
         let playhead = self.program.position.peek();
         let pointer_frame = geometry.frame_at(drag.pointer.x);
@@ -1058,7 +1084,7 @@ impl UiState {
                 let Some(lane) = geometry.clip_lane_at(drag.pointer) else {
                     return Some(refuse("Drop on a video clip"));
                 };
-                let track = &project.tracks()[lane];
+                let track = &project.tracks()[order[lane]];
                 let Some(clip) = track.clips.iter().find(|clip| {
                     pointer_frame >= clip.start_frame as f64
                         && pointer_frame
@@ -1108,7 +1134,7 @@ impl UiState {
                 let Some(lane) = geometry.clip_lane_at(drag.pointer) else {
                     return Some(refuse("Drop on a clip"));
                 };
-                let track = &project.tracks()[lane];
+                let track = &project.tracks()[order[lane]];
                 let Some(clip) = track.clips.iter().find(|clip| {
                     pointer_frame >= clip.start_frame as f64
                         && pointer_frame
@@ -1157,12 +1183,13 @@ impl UiState {
                 } else {
                     TrackKind::Video
                 };
-                let Some(lane) = geometry.nearest_lane(drag.pointer.y, |index| {
-                    !project.tracks()[index].locked && project.tracks()[index].kind == wanted
+                let Some(lane) = geometry.nearest_lane(drag.pointer.y, |row| {
+                    let track = &project.tracks()[order[row]];
+                    !track.locked && track.kind == wanted
                 }) else {
                     return Some(refuse("Unlock a compatible track before dropping clips"));
                 };
-                let track_id = project.tracks()[lane].id;
+                let track_id = project.tracks()[order[lane]].id;
                 let rate = &project.settings().frame_rate;
                 let duration =
                     super::state::media_frames(media, (rate.numerator, rate.denominator))
@@ -1226,8 +1253,8 @@ impl UiState {
                     .map(|(index, _)| index)
                     .collect();
                 let target = geometry
-                    .nearest_lane(drag.pointer.y, |index| same.contains(&index))
-                    .and_then(|lane| same.iter().position(|index| *index == lane))?;
+                    .nearest_lane(drag.pointer.y, |row| same.contains(&order[row]))
+                    .and_then(|row| same.iter().position(|index| *index == order[row]))?;
                 let from = same
                     .iter()
                     .position(|index| tracks[*index].id == anchor.0)?;
@@ -1346,12 +1373,16 @@ impl UiState {
     /// Imports files dropped on the window; over a track they are also
     /// placed there, one after another.
     pub fn drop_files(&self, paths: Vec<PathBuf>, point: Point) {
-        let geometry = self.timeline_geometry();
-        let placement = geometry.in_lanes(point).then(|| {
-            let lane = geometry.lane_at(point.y).unwrap_or(0);
-            let track_id = self.editor.borrow().project().tracks()[lane].id;
-            (track_id, geometry.frame_at(point.x).max(0.0).round() as u64)
-        });
+        let placement = {
+            let editor = self.editor.borrow();
+            let project = editor.project();
+            let (geometry, order) = self.timeline_geometry(project);
+            geometry.in_lanes(point).then(|| {
+                let lane = geometry.lane_at(point.y).unwrap_or(0);
+                let track_id = project.tracks()[order[lane]].id;
+                (track_id, geometry.frame_at(point.x).max(0.0).round() as u64)
+            })
+        };
         self.import_paths(paths, placement);
     }
 }
@@ -2242,6 +2273,16 @@ impl UiState {
                 return entries;
             };
             let track = &tracks[index];
+            let up_is_later = track.kind == TrackKind::Video
+                && self.settings.peek().video_track_order == VideoTrackOrder::Descending;
+            let has_neighbor = |later: bool| {
+                let candidates = if later {
+                    &tracks[index + 1..]
+                } else {
+                    &tracks[..index]
+                };
+                candidates.iter().any(|other| other.kind == track.kind)
+            };
             entries.push(MenuEntry::new(
                 "Rename track…",
                 Glyph::Title,
@@ -2253,22 +2294,18 @@ impl UiState {
                     "Move up",
                     Glyph::ChevronUp,
                     "",
-                    MenuCommand::MoveTrack(track_id, false),
+                    MenuCommand::MoveTrack(track_id, up_is_later),
                 )
-                .enabled(tracks[..index].iter().any(|other| other.kind == track.kind)),
+                .enabled(has_neighbor(up_is_later)),
             );
             entries.push(
                 MenuEntry::new(
                     "Move down",
                     Glyph::ChevronDown,
                     "",
-                    MenuCommand::MoveTrack(track_id, true),
+                    MenuCommand::MoveTrack(track_id, !up_is_later),
                 )
-                .enabled(
-                    tracks[index + 1..]
-                        .iter()
-                        .any(|other| other.kind == track.kind),
-                ),
+                .enabled(has_neighbor(!up_is_later)),
             );
             entries.push(MenuEntry::new(
                 if track.locked {
@@ -2328,7 +2365,7 @@ impl UiState {
     /// Opens the right-click menu for whatever is under `point` (window
     /// coordinates) on the timeline: a clip, a gap, or a track header.
     pub fn open_timeline_menu(&self, point: Point) {
-        let geometry = self.timeline_geometry();
+        let (geometry, order) = self.timeline_geometry(self.editor.borrow().project());
         if point.y < geometry.top() && point.x >= geometry.left() {
             let markers: Vec<u64> = {
                 let editor = self.editor.borrow();
@@ -2359,19 +2396,20 @@ impl UiState {
             self.open_menu(point, "Marker", entries);
             return;
         }
-        let Some(lane) = geometry
+        let Some(track_index) = geometry
             .lane_at(point.y)
             .filter(|_| point.y >= geometry.top())
+            .map(|row| order[row])
         else {
             return;
         };
         let (track_id, kind, label, locked, hit) = {
             let editor = self.editor.borrow();
             let tracks = editor.project().tracks();
-            let Some(track) = tracks.get(lane) else {
+            let Some(track) = tracks.get(track_index) else {
                 return;
             };
-            let number = tracks[..=lane]
+            let number = tracks[..=track_index]
                 .iter()
                 .filter(|t| t.kind == track.kind)
                 .count();
@@ -3239,8 +3277,12 @@ mod tests {
         let second = state.primary_clip().unwrap();
         state.select_clips(vec![first, second]);
         let point = Point {
-            x: state.timeline_geometry().left() + 10.0,
-            y: 50.0,
+            x: state
+                .timeline_geometry(state.editor.borrow().project())
+                .0
+                .left()
+                + 10.0,
+            y: state.test_lane_center(first.0),
         };
         state.open_timeline_menu(point);
         assert_eq!(state.selected.peek(), [first, second]);
@@ -3978,22 +4020,10 @@ mod tests {
         })));
         state.insert_media(1);
         let target = state.primary_clip().unwrap();
-        let geometry = state.timeline_geometry();
-        let lane = (0..400)
-            .find(|y| {
-                geometry
-                    .clip_lane_at(Point {
-                        x: geometry.left() + 10.0 * geometry.pixels_per_frame(),
-                        y: *y as f32,
-                    })
-                    .is_some_and(|index| {
-                        state.editor.borrow().project().tracks()[index].id == target.0
-                    })
-            })
-            .unwrap() as f32;
+        let (geometry, _) = state.timeline_geometry(state.editor.borrow().project());
         let pointer = Point {
             x: geometry.left() + 10.0 * geometry.pixels_per_frame(),
-            y: lane + 8.0,
+            y: state.test_lane_center(target.0),
         };
         let before = state.editor.borrow().project().clone();
         state.select_clip(None);
@@ -4079,13 +4109,13 @@ mod tests {
             });
             assert!(state.add_title());
             let target = state.primary_clip().unwrap();
-            let geometry = state.timeline_geometry();
+            let (geometry, _) = state.timeline_geometry(state.editor.borrow().project());
             let clip = state.editor.borrow().project().tracks()[0].clips[0].clone();
             let pointer = Point {
                 x: geometry.left()
                     + (clip.duration_frames as f32 * if out { 0.75 } else { 0.25 })
                         * geometry.pixels_per_frame(),
-                y: geometry.top() + 10.0,
+                y: state.test_lane_center(target.0),
             };
             let before = state.editor.borrow().project().clone();
             state.begin_transition_drag(TransitionKind::Dissolve, Point { x: 0.0, y: 0.0 });
@@ -4155,22 +4185,12 @@ mod tests {
         })));
         state.insert_media(1);
         let target = state.primary_clip().unwrap();
-        let geometry = state.timeline_geometry();
-        let y = (0..400)
-            .find(|y| {
-                geometry
-                    .clip_lane_at(Point {
-                        x: geometry.left() + 2.0,
-                        y: *y as f32,
-                    })
-                    .is_some_and(|i| state.editor.borrow().project().tracks()[i].id == target.0)
-            })
-            .unwrap();
+        let (geometry, _) = state.timeline_geometry(state.editor.borrow().project());
         state.drag.set(Some(DragState {
             payload: DragPayload::Transition(TransitionKind::Fade),
             pointer: Point {
                 x: geometry.left() + 2.0,
-                y: y as f32 + 2.0,
+                y: state.test_lane_center(target.0),
             },
         }));
         let plan = state.drop_plan().unwrap();
@@ -4190,7 +4210,7 @@ mod tests {
         assert!(state.add_title());
         let selection = state.selected.peek();
         let before = state.editor.borrow().project().clone();
-        let geometry = state.timeline_geometry();
+        let (geometry, _) = state.timeline_geometry(state.editor.borrow().project());
         for pointer in [
             Point {
                 x: geometry.left() + 500.0 * geometry.pixels_per_frame(),
@@ -4263,7 +4283,7 @@ mod tests {
             to_frame: 45,
         }));
         state.select_clips(vec![(0, 1), (0, 2)]);
-        let geometry = state.timeline_geometry();
+        let (geometry, _) = state.timeline_geometry(state.editor.borrow().project());
         state.drag.set(Some(DragState {
             payload: DragPayload::Clips {
                 anchor: (0, 1),
@@ -4271,7 +4291,7 @@ mod tests {
             },
             pointer: Point {
                 x: geometry.left() - 300.0,
-                y: geometry.top() + 10.0,
+                y: state.test_lane_center(0),
             },
         }));
         assert!(state.drop_plan().unwrap().valid);
@@ -4291,7 +4311,7 @@ mod tests {
             payload: DragPayload::Media(3),
             pointer: Point {
                 x: geometry.left() - 80.0,
-                y: geometry.top() + 75.0,
+                y: state.test_lane_center(1),
             },
         }));
         let plan = state.drop_plan().unwrap();
@@ -4317,7 +4337,7 @@ mod tests {
         assert!(
             !entries
                 .iter()
-                .find(|entry| entry.label == "Move up")
+                .find(|entry| entry.label == "Move down")
                 .unwrap()
                 .enabled
         );
@@ -4567,7 +4587,7 @@ mod tests {
             2
         );
 
-        let geometry = state.timeline_geometry();
+        let (geometry, _) = state.timeline_geometry(state.editor.borrow().project());
         let x = |frame: u64| {
             geometry.left()
                 + (frame - state.timeline_start.peek()) as f32 * geometry.pixels_per_frame()
@@ -4643,7 +4663,7 @@ mod tests {
         };
         let clip_point = Point {
             x: super::super::timeline_view::HEADER_WIDTH + 50.0,
-            y: 50.0,
+            y: state.test_lane_center(0),
         };
         state.open_timeline_menu(clip_point);
         assert_eq!(state.selected.peek(), vec![(0, 1)]);
@@ -4658,7 +4678,7 @@ mod tests {
 
         state.open_timeline_menu(Point {
             x: 128.0 + 900.0,
-            y: 50.0,
+            y: state.test_lane_center(0),
         });
         let gap = labels(&state);
         assert!(gap.contains(&"Add title here".to_string()));

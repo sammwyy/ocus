@@ -22,7 +22,7 @@ use crate::media::composite::title_outline_radius;
 use crate::media::{Media, MediaKind};
 use crate::project::export_settings::{AudioCodec, Container, EncodingSpeed, VideoCodec};
 use crate::project::{Command, Project};
-use crate::settings::ThemeMode;
+use crate::settings::{ThemeMode, VideoTrackOrder};
 use crate::timeline::effects::{EffectCategory, EffectKind};
 use crate::timeline::{
     Clip, ClipContent, ColorAdjust, Mask, MaskShape, Playback, SlideDirection, Title, Track,
@@ -4499,10 +4499,10 @@ fn inspector(state: &UiState, project: &Project, width: f32, busy: bool) -> Boxe
 fn timeline_lanes(state: &UiState, project: &Project, fps: (u32, u32)) -> Vec<Lane> {
     let labels = track_labels(project);
     let draft = state.trim_draft.get();
-    project
-        .tracks()
-        .iter()
-        .zip(&labels)
+    state
+        .timeline_track_order(project)
+        .into_iter()
+        .map(|index| (&project.tracks()[index], &labels[index]))
         .map(|(track, (_, label))| Lane {
             track_id: track.id,
             kind: track.kind,
@@ -6373,6 +6373,29 @@ fn open_project_link(url: &'static str, state: &UiState) {
     }
 }
 
+fn timeline_settings(state: &UiState, order: VideoTrackOrder, width: f32) -> BoxedWidget {
+    let state = state.clone();
+    Box::new(
+        Flex::column()
+            .width(width)
+            .gap(12.0)
+            .child(heading("Timeline", text_color(), 16.0))
+            .child(Box::new(
+                Flex::row()
+                    .gap(10.0)
+                    .align(Align::Center)
+                    .child(Box::new(Checkbox::new(
+                        order == VideoTrackOrder::Ascending,
+                        move || state.toggle_video_track_order(),
+                    )))
+                    .child(heading("Ascending video tracks", text_color(), 11.0)),
+            ))
+            .child(text("Off: V2 above V1 (default).", muted(), 11.0))
+            .child(text("On: V1 above V2.", muted(), 11.0))
+            .child(text("Only changes the timeline display.", muted(), 10.0)),
+    )
+}
+
 fn performance_settings(state: &UiState, hardware: bool, proxies: bool, width: f32) -> BoxedWidget {
     let backends = crate::media::hardware::Backend::PLATFORM
         .iter()
@@ -6691,6 +6714,13 @@ fn settings_modal(state: &UiState, viewport: Size) -> BoxedWidget {
                 SettingsPage::Appearance,
             ))
             .child(settings_nav(
+                "Timeline",
+                page == SettingsPage::Timeline,
+                nav_width - 24.0,
+                state,
+                SettingsPage::Timeline,
+            ))
+            .child(settings_nav(
                 "Performance",
                 page == SettingsPage::Performance,
                 nav_width - 24.0,
@@ -6757,6 +6787,11 @@ fn settings_modal(state: &UiState, viewport: Size) -> BoxedWidget {
                                         .child(
                                             match page {
                                                 SettingsPage::Appearance => content,
+                                                SettingsPage::Timeline => timeline_settings(
+                                                    state,
+                                                    settings.video_track_order,
+                                                    content_width,
+                                                ),
                                                 SettingsPage::Performance => performance_settings(
                                                     state,
                                                     settings.hardware_acceleration,
@@ -7189,7 +7224,7 @@ mod tests {
         state.insert_media(1);
         state.open_timeline_menu(Point {
             x: super::super::timeline_view::HEADER_WIDTH + 10.0,
-            y: 50.0,
+            y: state.test_lane_center(0),
         });
         let before = state.editor.borrow().project().clone();
         creamui::reactive::with_context_scope(|| {
@@ -7660,7 +7695,6 @@ mod tests {
     use super::*;
     use crate::media::preview::{StoryboardKey, storyboard};
     use crate::ui::state::clip_storyboard_key;
-    use crate::ui::timeline_view::RULER_HEIGHT;
     use creamui::core::{Painter, Point, Rect, Renderer, RgbaImage, TextAlign, Widget};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -8398,7 +8432,12 @@ mod tests {
             assert_eq!(inspector_painter.image_ids, vec![first_id]);
             let mut timeline = view(&state);
             timeline.span = 40;
-            let images = timeline.lanes[0].clips[0].images.as_ref().unwrap();
+            let lane = timeline
+                .lanes
+                .iter()
+                .find(|lane| lane.track_id == 0)
+                .unwrap();
+            let images = lane.clips[0].images.as_ref().unwrap();
             let mut painter = TestPainter::default();
             timeline.paint(&mut painter, TIMELINE);
             assert!(painter.image_ids.len() > 3);
@@ -8514,14 +8553,20 @@ mod tests {
         state.timeline_rect.set(TIMELINE);
         assert!(state.add_title());
         let mut timeline = view(&state);
-        timeline.lanes[0].clips[0].name = "Clip".into();
+        let row = timeline
+            .lanes
+            .iter()
+            .position(|lane| lane.track_id == 0)
+            .unwrap();
+        let lane_top = timeline.geometry(TIMELINE).lane_rect(row).y;
+        timeline.lanes[row].clips[0].name = "Clip".into();
         for duration in [1, 12, 150] {
-            timeline.lanes[0].clips[0].duration = duration;
-            timeline.lanes[0].clips[0].playback = Playback::Forward;
+            timeline.lanes[row].clips[0].duration = duration;
+            timeline.lanes[row].clips[0].playback = Playback::Forward;
             let mut forward = TestPainter::default();
             timeline.paint(&mut forward, TIMELINE);
             for playback in [Playback::Reverse, Playback::Freeze] {
-                timeline.lanes[0].clips[0].playback = playback;
+                timeline.lanes[row].clips[0].playback = playback;
                 let mut painter = TestPainter::default();
                 timeline.paint(&mut painter, TIMELINE);
                 let added: Vec<_> = painter
@@ -8538,7 +8583,7 @@ mod tests {
                     for (rect, _) in added {
                         assert!(rect.x >= x && rect.x + rect.width <= end, "{rect:?}");
                         assert!(
-                            rect.y >= RULER_HEIGHT && rect.y + rect.height <= RULER_HEIGHT + 20.0,
+                            rect.y >= lane_top && rect.y + rect.height <= lane_top + 20.0,
                             "{rect:?}"
                         );
                     }
@@ -10758,6 +10803,52 @@ mod tests {
     }
 
     #[test]
+    fn timeline_settings_checkbox_reverses_video_rows_without_editing_project() {
+        let state = UiState::new();
+        let before = state.editor.borrow().project().clone();
+        let track_ids = || {
+            view(&state)
+                .lanes
+                .iter()
+                .map(|lane| lane.track_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(track_ids(), [1, 0, 2, 3]);
+        state.open_settings();
+        state.settings_page.set(SettingsPage::Timeline);
+        creamui::reactive::with_context_scope(|| {
+            creamui::reactive::provide_context(creamui::ThemeProvider::new(creamui::Theme::dark()));
+            let viewport = Size {
+                width: 1280.0,
+                height: 760.0,
+            };
+            let mut painter = TestPainter::default();
+            let scene = Renderer::new().render(build(&state, viewport), viewport, &mut painter);
+            let label = painter
+                .bounds
+                .iter()
+                .find(|(label, _)| label == "Ascending video tracks")
+                .unwrap()
+                .1;
+            scene
+                .hit_test(Point {
+                    x: label.x - 16.0,
+                    y: label.y + label.height / 2.0,
+                })
+                .expect("video track order checkbox must be clickable")();
+        });
+        assert_eq!(
+            state.settings.peek().video_track_order,
+            VideoTrackOrder::Ascending
+        );
+        assert_eq!(track_ids(), [0, 1, 2, 3]);
+        assert_eq!(state.editor.borrow().project(), &before);
+        assert!(!state.dirty.peek());
+        state.toggle_video_track_order();
+        assert_eq!(track_ids(), [1, 0, 2, 3]);
+    }
+
+    #[test]
     fn proxy_preference_is_only_in_performance_and_remains_clickable() {
         let state = UiState::new();
         state.open_settings();
@@ -10967,6 +11058,58 @@ mod tests {
     }
 
     #[test]
+    fn upper_video_row_matches_preview_and_export_z_order() {
+        use crate::media::composite::{Compositor, VisualPlan};
+        use std::sync::atomic::AtomicBool;
+
+        let state = UiState::new();
+        let fixture = tempfile::tempdir().unwrap();
+        for (track_id, rgb) in [(0, [255, 0, 0]), (1, [0, 255, 0])] {
+            let id = track_id + 1;
+            let path = fixture.path().join(format!("{id}.ppm"));
+            let mut ppm = b"P6\n16 9\n255\n".to_vec();
+            ppm.extend(rgb.repeat(16 * 9));
+            std::fs::write(&path, ppm).unwrap();
+            assert!(state.edit(Command::ImportMedia(Media {
+                id,
+                path,
+                kind: MediaKind::Image,
+                duration_us: None,
+                has_audio: false,
+            })));
+            assert!(state.edit(Command::InsertClip {
+                track_id,
+                clip: Box::new(Clip {
+                    id,
+                    content: ClipContent::Media { media_id: id },
+                    ..destination_clip(0, 30)
+                }),
+            }));
+        }
+        let timeline = view(&state);
+        let editor = state.editor.borrow();
+        let project = editor.project();
+        for plan in [
+            VisualPlan::from_project(project),
+            VisualPlan::for_export(project, false),
+        ] {
+            let frame = Compositor::new(plan, 16, 9, (30, 1))
+                .frame(0, &std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap()
+                .unwrap();
+            let top_track_id = if frame.pixels[0] > frame.pixels[1] {
+                0
+            } else {
+                1
+            };
+            assert_eq!(
+                timeline.lanes[0].track_id, top_track_id,
+                "the visually upper row must be the foreground in the composition"
+            );
+        }
+    }
+
+    #[test]
     fn locked_lanes_refuse_pointer_and_marquee_selection() {
         let state = UiState::new();
         state.timeline_rect.set(TIMELINE);
@@ -10977,8 +11120,9 @@ mod tests {
         }));
         assert!(state.selected.peek().is_empty());
         let timeline = view(&state);
-        press(&timeline, at(30.0), 50.0);
-        drag_to(&timeline, at(45.0), 50.0);
+        let y = lane_y(&timeline, 0);
+        press(&timeline, at(30.0), y);
+        drag_to(&timeline, at(45.0), y);
         release(&timeline);
         assert!(state.selected.peek().is_empty());
         state.select_all();
@@ -11000,9 +11144,10 @@ mod tests {
         });
         let timeline = view(&state);
         let double_click = timeline.on_double_click_at().unwrap();
-        double_click(Point { x: 110.0, y: 45.0 });
+        let y = lane_y(&timeline, 0);
+        double_click(Point { x: 110.0, y });
         assert!(state.rename_track.peek().is_none());
-        double_click(Point { x: 20.0, y: 45.0 });
+        double_click(Point { x: 20.0, y });
         assert_eq!(state.rename_track.peek(), Some(0));
         state.track_name.set_value("x".repeat(33));
         state.apply_track_rename();
@@ -11074,6 +11219,16 @@ mod tests {
         height: 240.0,
     };
 
+    fn lane_y(timeline: &TimelineView, track_id: u64) -> f32 {
+        let row = timeline
+            .lanes
+            .iter()
+            .position(|lane| lane.track_id == track_id)
+            .unwrap();
+        let lane = timeline.geometry(TIMELINE).lane_rect(row);
+        lane.y + lane.height / 2.0
+    }
+
     /// The timeline x for `frame` with a 1000 px wide, 300 frame view.
     fn at(frame: f32) -> f32 {
         super::super::timeline_view::HEADER_WIDTH + frame * 1000.0 / 300.0
@@ -11105,7 +11260,7 @@ mod tests {
             let before = state.editor.borrow().project().clone();
             let status = state.status.peek();
             let timeline = view(&state);
-            press(&timeline, at(0.0), 50.0);
+            press(&timeline, at(0.0), lane_y(&timeline, 0));
             release(&timeline);
             assert_eq!(state.status.peek(), status);
             assert_eq!(state.editor.borrow().project(), &before);
@@ -11121,21 +11276,24 @@ mod tests {
         state.run(Action::AddTitle);
         let original = selected_clip(&state).unwrap().1;
         let timeline = view(&state);
-        press(&timeline, at(1.0), 50.0);
+        let y = lane_y(&timeline, 0);
+        press(&timeline, at(1.0), y);
         assert!(matches!(
             *state.gesture.borrow(),
             super::super::interaction::Gesture::Trim { left: true, .. }
         ));
-        drag_to(&timeline, at(20.0), 50.0);
-        drag_to(&timeline, at(30.0), 50.0);
+        drag_to(&timeline, at(20.0), y);
+        drag_to(&timeline, at(30.0), y);
         assert_eq!(selected_clip(&state).unwrap().1, original);
         assert!(state.trim_draft.peek().is_some());
         let preview = view(&state);
-        assert_eq!(preview.lanes[0].clips[0].start, 30);
-        assert_eq!(
-            preview.lanes[0].clips[0].duration,
-            original.duration_frames - 30
-        );
+        let lane = preview
+            .lanes
+            .iter()
+            .find(|lane| lane.track_id == 0)
+            .unwrap();
+        assert_eq!(lane.clips[0].start, 30);
+        assert_eq!(lane.clips[0].duration, original.duration_frames - 30);
         let mut painter = TestPainter::default();
         preview.paint(&mut painter, TIMELINE);
         assert!(painter.labels.iter().any(
@@ -11150,10 +11308,10 @@ mod tests {
         );
         state.run(Action::Undo);
         assert_eq!(selected_clip(&state).unwrap().1, original);
-        press(&timeline, at(1.0), 50.0);
-        drag_to(&timeline, at(40.0), 50.0);
+        press(&timeline, at(1.0), y);
+        drag_to(&timeline, at(40.0), y);
         state.run(Action::Escape);
-        drag_to(&timeline, at(50.0), 50.0);
+        drag_to(&timeline, at(50.0), y);
         release(&timeline);
         assert_eq!(
             state.editor.borrow().project().tracks()[0].clips[0],
@@ -11161,7 +11319,7 @@ mod tests {
         );
         assert_eq!(state.selected.peek(), vec![(0, original.id)]);
         assert!(state.trim_draft.peek().is_none());
-        press(&timeline, at(30.0), 50.0);
+        press(&timeline, at(30.0), y);
         assert!(matches!(
             *state.gesture.borrow(),
             super::super::interaction::Gesture::Clip { .. }
@@ -12401,7 +12559,8 @@ mod tests {
         assert!(state.add_title());
         state.select_clip(None);
         let timeline = view(&state);
-        press(&timeline, at(30.0), 50.0);
+        let (base_y, overlay_y) = (lane_y(&timeline, 0), lane_y(&timeline, 1));
+        press(&timeline, at(30.0), base_y);
         release(&timeline);
         assert_eq!(state.selected.peek(), vec![(0, 1)]);
         assert_eq!(state.program.position.peek(), 30);
@@ -12410,13 +12569,13 @@ mod tests {
             ctrl: true,
             ..Default::default()
         });
-        press(&timeline, at(120.0), 50.0);
+        press(&timeline, at(120.0), base_y);
         release(&timeline);
         assert_eq!(state.selected.peek(), vec![(0, 1), (0, 2)]);
         state.modifiers.set(Default::default());
 
-        press(&timeline, at(120.0), 50.0);
-        drag_to(&timeline, at(150.0), 110.0);
+        press(&timeline, at(120.0), base_y);
+        drag_to(&timeline, at(150.0), overlay_y);
         assert!(state.drag.peek().is_some());
         assert_eq!(state.drop_plan().unwrap().ghosts.len(), 2);
         release(&timeline);
@@ -12436,8 +12595,8 @@ mod tests {
 
         state.select_clip(None);
         let timeline = view(&state);
-        press(&timeline, at(250.0), 50.0);
-        drag_to(&timeline, at(5.0), 60.0);
+        press(&timeline, at(250.0), base_y);
+        drag_to(&timeline, at(5.0), base_y + 10.0);
         assert!(state.marquee.peek().is_some());
         assert_eq!(state.selected.peek(), vec![(0, 1), (0, 2)]);
         release(&timeline);
@@ -12457,7 +12616,7 @@ mod tests {
         state.begin_media_drag(9, Point { x: 10.0, y: 10.0 });
         state.drag_pointer(Point {
             x: at(200.0),
-            y: 120.0,
+            y: overlay_y,
         });
         let plan = state.drop_plan().unwrap();
         assert!(plan.valid);
@@ -12469,7 +12628,7 @@ mod tests {
         state.begin_media_drag(9, Point { x: 10.0, y: 10.0 });
         state.drag_pointer(Point {
             x: at(30.0),
-            y: 50.0,
+            y: base_y,
         });
         assert!(!state.drop_plan().unwrap().valid);
         state.run(Action::Escape);

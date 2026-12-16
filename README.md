@@ -42,7 +42,7 @@ cargo run --locked
 ## Make your first edit
 
 1. **Import your media.** Choose **File → Import media…** or drop files into the media bin. Select a source to preview it.
-2. **Build your timeline.** Drag a source from the bin onto a track. Drag a clip's edge to trim it, or move the playhead and press **S** to split the selected clip. Video on V2 appears over V1, the base layer.
+2. **Build your timeline.** Drag a source from the bin onto a track. Drag a clip's edge to trim it, or move the playhead and press **S** to split the selected clip. V2 sits above V1, the base layer, and appears on top in the video. **Settings → Timeline** can show video tracks in ascending order without changing the composition.
 3. **Add a title.** Move the playhead over your footage and choose **Title**. Edit the text and style in the Inspector, then position it in the Program monitor.
 
 Use the left panel's **Media · Effects · Transitions** tabs to build your edit.

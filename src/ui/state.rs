@@ -17,7 +17,7 @@ use crate::project::export_settings::{
 };
 use crate::project::interchange::{self, Format, Imported};
 use crate::project::{Command, Editor, FrameRate, Project, VideoSettings, recovery, store};
-use crate::settings::{self, Settings, ThemeMode};
+use crate::settings::{self, Settings, ThemeMode, VideoTrackOrder};
 use crate::timeline::{Clip, ClipContent, Playback, Title, TrackKind, Transform};
 use creamui::core::{Modifiers, Point, Rect, RgbaImage};
 use creamui::widgets::{
@@ -65,6 +65,7 @@ pub(crate) enum ExportPage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsPage {
     Appearance,
+    Timeline,
     Performance,
     About,
 }
@@ -867,6 +868,18 @@ impl UiState {
         let mut settings = self.settings.peek();
         settings.hardware_acceleration = !settings.hardware_acceleration;
         self.update_settings(settings);
+    }
+
+    pub fn toggle_video_track_order(&self) {
+        self.cancel_drag();
+        let mut settings = self.settings.peek();
+        settings.video_track_order = match settings.video_track_order {
+            VideoTrackOrder::Descending => VideoTrackOrder::Ascending,
+            VideoTrackOrder::Ascending => VideoTrackOrder::Descending,
+        };
+        self.track_scroll.set(0.0);
+        self.update_settings(settings);
+        self.queue_storyboards();
     }
 
     pub fn sync_system_theme(&self) {
@@ -2641,27 +2654,10 @@ impl UiState {
             project.settings().frame_rate.numerator,
             project.settings().frame_rate.denominator,
         );
-        let start = self.timeline_start.peek();
-        let weights: Vec<_> = project
-            .tracks()
-            .iter()
-            .map(|track| {
-                super::timeline_view::lane_weight(
-                    track.kind,
-                    track.clips.iter().any(|clip| clip.linked_audio),
-                )
-            })
-            .collect();
-        let geometry = super::timeline_view::Geometry::new(
-            self.timeline_rect.get(),
-            &weights,
-            start,
-            self.visible_frames(),
-            self.track_scroll.peek(),
-        );
-        let keys: Vec<_> = project
-            .tracks()
-            .iter()
+        let (geometry, track_order) = self.timeline_geometry(project);
+        let keys: Vec<_> = track_order
+            .into_iter()
+            .map(|index| &project.tracks()[index])
             .enumerate()
             .filter(|(_, track)| track.kind == TrackKind::Video)
             .flat_map(|(index, track)| track.clips.iter().map(move |clip| (index, clip)))

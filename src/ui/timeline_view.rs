@@ -506,6 +506,11 @@ impl Geometry {
             })
     }
 
+    #[cfg(test)]
+    pub(super) fn lane_rect(&self, row: usize) -> Rect {
+        self.lanes[row]
+    }
+
     pub(super) fn in_lanes(&self, point: Point) -> bool {
         point.x <= self.right() && self.lane_at(point.y).is_some()
     }
@@ -632,7 +637,7 @@ impl TimelineView {
             .collect()
     }
 
-    fn geometry(&self, rect: Rect) -> Geometry {
+    pub(super) fn geometry(&self, rect: Rect) -> Geometry {
         Geometry::new(rect, &self.weights(), self.start, self.span, self.scroll)
     }
 

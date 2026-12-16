@@ -33,6 +33,7 @@ pub(crate) struct Settings {
     pub hardware_acceleration: bool,
     pub video_track_order: VideoTrackOrder,
     pub library_sidebar_collapsed: bool,
+    pub tabbed_monitor: bool,
 }
 
 impl Default for Settings {
@@ -45,6 +46,7 @@ impl Default for Settings {
             hardware_acceleration: true,
             video_track_order: VideoTrackOrder::default(),
             library_sidebar_collapsed: false,
+            tabbed_monitor: false,
         }
     }
 }
@@ -224,6 +226,18 @@ mod tests {
         assert_eq!(settings.last_export_directory, None);
         assert_eq!(settings.theme, ThemeMode::Dark);
         assert!(settings.hardware_acceleration);
+    }
+
+    #[test]
+    fn tabbed_monitor_defaults_off_and_round_trips() {
+        let old = toml::from_str::<Settings>("theme = 'dark'").unwrap();
+        assert!(!old.tabbed_monitor);
+        let settings = Settings {
+            tabbed_monitor: true,
+            ..old
+        };
+        let serialized = toml::to_string(&settings).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&serialized).unwrap(), settings);
     }
 
     #[test]

@@ -137,6 +137,7 @@ pub(crate) enum Action {
     FreezeFrame,
     PlayPause,
     PlayPauseLastMonitor,
+    SwitchMonitor,
     StepBack,
     StepForward,
     SecondBack,
@@ -196,6 +197,7 @@ const KEY_BINDINGS: &[(Key, bool, bool, Action)] = &[
     (Key::Char('f'), false, true, Action::FreezeFrame),
     (Key::Char(' '), false, false, Action::PlayPauseLastMonitor),
     (Key::Char('k'), false, false, Action::PlayPause),
+    (Key::Char('p'), true, true, Action::SwitchMonitor),
     (Key::Left, false, false, Action::StepBack),
     (Key::Right, false, false, Action::StepForward),
     (Key::Left, false, true, Action::SecondBack),
@@ -236,6 +238,7 @@ impl Action {
         match self {
             Self::PlayPause
             | Self::PlayPauseLastMonitor
+            | Self::SwitchMonitor
             | Self::StepBack
             | Self::StepForward
             | Self::SecondBack
@@ -287,6 +290,7 @@ impl Action {
             Self::FreezeFrame => "Add freeze frame",
             Self::PlayPause => "Play / pause",
             Self::PlayPauseLastMonitor => "Play / pause last used monitor",
+            Self::SwitchMonitor => "Switch Source / Program tab",
             Self::StepBack => "Previous frame",
             Self::StepForward => "Next frame",
             Self::SecondBack => "Back one second",
@@ -640,6 +644,10 @@ impl UiState {
                 PlaybackMonitor::Program
             }),
             Action::PlayPauseLastMonitor => self.toggle_last_playback_monitor(),
+            Action::SwitchMonitor => self.show_monitor(match self.visible_monitor.peek() {
+                PlaybackMonitor::Program => PlaybackMonitor::Source,
+                PlaybackMonitor::Source => PlaybackMonitor::Program,
+            }),
             Action::StepBack => self.seek(frame.saturating_sub(1)),
             Action::StepForward => self.seek((frame + 1).min(last)),
             Action::SecondBack => self.seek(frame.saturating_sub(second)),
@@ -992,6 +1000,7 @@ impl UiState {
 
     pub(super) fn select_timed_effect(&self, id: u64) {
         creamui::reactive::batch(|| {
+            self.show_monitor(PlaybackMonitor::Program);
             self.select_clip(None);
             self.selected_media.set(None);
             self.selected_timed_effect.set(Some(id));
@@ -1089,6 +1098,7 @@ impl UiState {
     }
 
     pub fn cancel_drag(&self) {
+        self.timeline_monitor_switch.set(None);
         *self.gesture.borrow_mut() = Gesture::Idle;
         self.trim_draft.set(None);
         self.drag.set(None);
@@ -1537,6 +1547,7 @@ pub(crate) enum MenuCommand {
     Settings,
     About,
     FitTimeline,
+    ToggleMonitorLayout,
     ImportTimeline,
     ExportTimeline(Format),
     ReverseClip(ClipRef),
@@ -1902,6 +1913,7 @@ impl UiState {
                 self.settings_page.set(SettingsPage::About);
             }
             MenuCommand::FitTimeline => self.zoom_to_fit(),
+            MenuCommand::ToggleMonitorLayout => self.toggle_monitor_layout(),
             MenuCommand::ImportTimeline => self.import_timeline_dialog(),
             MenuCommand::ExportTimeline(format) => self.export_timeline_dialog(format),
             MenuCommand::ReverseClip(target) => self.reverse_clip(target),
@@ -1998,6 +2010,13 @@ impl UiState {
                 .enabled(self.timeline_zoom.peek() < ZOOM_SECONDS.len() - 1),
                 MenuEntry::new("Fit timeline", Glyph::Expand, "", MenuCommand::FitTimeline)
                     .enabled(self.sequence_end() > 0),
+                MenuEntry::new(
+                    "Tabbed Source / Program",
+                    Glyph::Film,
+                    "",
+                    MenuCommand::ToggleMonitorLayout,
+                )
+                .checked(self.settings.peek().tabbed_monitor),
             ],
             BarMenu::Help => vec![MenuEntry::new(
                 "About Ocus",
@@ -3472,6 +3491,40 @@ mod tests {
         state.insert_media(1);
         state.select_media(1);
         (state, source)
+    }
+
+    #[test]
+    fn view_menu_and_shortcut_switch_monitor_layout_and_space_target() {
+        let (state, _source) = playback_state();
+        let point = Point { x: 0.0, y: 46.0 };
+        state.show_bar_menu(BarMenu::View, point, true);
+        let menu = state.menu.peek().unwrap();
+        let toggle = menu_entry(&menu.entries, "Tabbed Source / Program");
+        assert!(!toggle.checked);
+        state.run_menu(toggle.command.unwrap());
+        state.show_bar_menu(BarMenu::View, point, true);
+        assert!(
+            menu_entry(
+                &state.menu.peek().unwrap().entries,
+                "Tabbed Source / Program"
+            )
+            .checked
+        );
+        state.close_menu();
+
+        state.select_media(1);
+        assert!(state.visible_monitor.peek() == PlaybackMonitor::Source);
+        state.run(Action::PlayPauseLastMonitor);
+        assert!(state.source.playing.peek());
+        state.run(Action::SwitchMonitor);
+        assert!(state.visible_monitor.peek() == PlaybackMonitor::Program);
+        assert!(!state.source.playing.peek());
+        state.run(Action::PlayPauseLastMonitor);
+        assert!(state.program.playing.peek());
+        state.run(Action::PlayPauseLastMonitor);
+        assert!(!state.program.playing.peek());
+        state.toggle_monitor_layout();
+        assert!(!state.settings.peek().tabbed_monitor);
     }
 
     #[test]

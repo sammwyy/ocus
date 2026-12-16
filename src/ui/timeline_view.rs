@@ -2073,6 +2073,7 @@ impl Widget for TimelineView {
                 }
                 return;
             }
+            state.timeline_monitor_switch.set(Some(false));
             if let Some(row) = geometry.clip_lane_at(position)
                 && removable[row].0 == crate::timeline::EFFECTS_TRACK_ID
             {
@@ -2347,6 +2348,9 @@ impl Widget for TimelineView {
                     }
                 }
                 _ => {}
+            }
+            if state.timeline_monitor_switch.take() == Some(true) {
+                state.show_monitor(super::state::PlaybackMonitor::Program);
             }
         }))
     }

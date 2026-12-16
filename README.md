@@ -47,6 +47,8 @@ cargo run --locked
 
 Use the left sidebar to browse **All Media**, **Videos**, **Images** or **Sounds**.
 Use the chevron at the top to switch between labels and icons only. Ocus remembers your choice.
+Choose **View → Tabbed Source / Program** to share one monitor between Source
+and Program. Click a tab or use **Ctrl+Shift+P** (**Cmd+Shift+P** on macOS) to switch.
 Drag a processing effect from **Video Effects** or **Sound Effects** onto the
 **Effects** track. Move or trim the effect directly in the timeline, or select
 it to set its start, duration and target tracks in the Inspector. Speed, Reverse,

@@ -88,7 +88,10 @@ pub struct Marker {
 pub enum TrackKind {
     Video,
     Audio,
+    Effects,
 }
+
+pub const EFFECTS_TRACK_ID: u64 = u64::MAX;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Effect {

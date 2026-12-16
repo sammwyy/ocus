@@ -1,5 +1,7 @@
 mod noise_reduction;
 
+use crate::timeline::effects::{TimedEffect, TimedEffectSettings};
+
 use crate::media::{Media, MediaKind};
 use crate::project::Project;
 use crate::timeline::{Clip, ClipContent, Playback, TrackKind};
@@ -233,6 +235,7 @@ pub(crate) fn waveform(
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioSource {
+    pub timed_effects: Vec<TimedEffect>,
     pub speed: f64,
     pub playback: crate::timeline::Playback,
     pub path: PathBuf,
@@ -273,6 +276,23 @@ impl AudioPlan {
                     }
                     let media = project.media().iter().find(|media| media.id == media_id)?;
                     audible(track.kind, clip, media).then(|| AudioSource {
+                        timed_effects: project
+                            .timed_effects()
+                            .iter()
+                            .filter(|effect| {
+                                effect.targets.contains(&track.id)
+                                    && matches!(
+                                        effect.settings,
+                                        TimedEffectSettings::NoiseReduction
+                                            | TimedEffectSettings::Fades { .. }
+                                    )
+                                    && effect.start_frame
+                                        < clip.start_frame.saturating_add(clip.duration_frames)
+                                    && effect.start_frame.saturating_add(effect.duration_frames)
+                                        > clip.start_frame
+                            })
+                            .cloned()
+                            .collect(),
                         speed: clip.speed,
                         playback: clip.playback,
                         path: media.path.clone(),
@@ -312,6 +332,7 @@ pub(crate) fn carries_sound(kind: TrackKind, clip: &Clip, media: &Media) -> bool
     match kind {
         TrackKind::Video => clip.linked_audio && media.has_audio,
         TrackKind::Audio => media.kind == MediaKind::Audio || media.has_audio,
+        TrackKind::Effects => false,
     }
 }
 
@@ -435,6 +456,9 @@ pub fn feed(
         reverse: Option<ReverseAudioReader>,
         noise_reduction: bool,
         denoiser: Option<Box<NoiseReduction>>,
+        dry: VecDeque<f32>,
+        timed_denoise: Vec<std::ops::Range<u64>>,
+        timed_fades: Vec<(std::ops::Range<u64>, u64, u64)>,
         begin: u64,
         end: u64,
         volume: f32,
@@ -474,6 +498,37 @@ pub fn feed(
                 }),
                 noise_reduction: source.noise_reduction,
                 denoiser: None,
+                dry: VecDeque::new(),
+                timed_denoise: source
+                    .timed_effects
+                    .iter()
+                    .filter(|effect| matches!(effect.settings, TimedEffectSettings::NoiseReduction))
+                    .map(|effect| {
+                        to_samples(effect.start_frame)
+                            ..to_samples(effect.start_frame + effect.duration_frames)
+                    })
+                    .collect(),
+                timed_fades: source
+                    .timed_effects
+                    .iter()
+                    .filter_map(|effect| {
+                        let TimedEffectSettings::Fades {
+                            in_frames,
+                            out_frames,
+                        } = effect.settings
+                        else {
+                            return None;
+                        };
+                        let begin = to_samples(effect.start_frame);
+                        let end = to_samples(effect.start_frame + effect.duration_frames);
+                        let duration = end - begin;
+                        Some((
+                            begin..end,
+                            to_samples(in_frames).min(duration),
+                            to_samples(out_frames).min(duration),
+                        ))
+                    })
+                    .collect(),
                 begin: to_samples(from),
                 end: to_samples(until),
                 volume: source.volume,
@@ -509,9 +564,9 @@ pub fn feed(
                         cancelled.clone(),
                     ) {
                         Ok(Some(reader)) => {
-                            slot.denoiser = slot
-                                .noise_reduction
-                                .then(|| Box::new(NoiseReduction::new(slot.end - slot.begin)));
+                            slot.denoiser = (slot.noise_reduction
+                                || !slot.timed_denoise.is_empty())
+                            .then(|| Box::new(NoiseReduction::new(slot.end - slot.begin)));
                             slot.reader.insert(reader)
                         }
                         Ok(None) => {
@@ -534,6 +589,9 @@ pub fn feed(
                 denoiser.read(&mut sound, frames, |out, count| {
                     let before = out.len();
                     reader.read(out, count, &cancelled)?;
+                    if !slot.noise_reduction {
+                        slot.dry.extend(&out[before..]);
+                    }
                     Ok((out.len() - before) / CHANNELS)
                 })
             } else {
@@ -544,6 +602,20 @@ pub fn feed(
                     for (index, frame) in sound.as_chunks::<CHANNELS>().0.iter().enumerate() {
                         let offset = (from - position) as usize * CHANNELS + index * CHANNELS;
                         let sample = from + index as u64;
+                        let dry = if slot.denoiser.is_some() && !slot.noise_reduction {
+                            std::array::from_fn(|_| slot.dry.pop_front().unwrap_or(0.0))
+                        } else {
+                            *frame
+                        };
+                        let frame = if slot
+                            .timed_denoise
+                            .iter()
+                            .any(|range| range.contains(&sample))
+                        {
+                            *frame
+                        } else {
+                            dry
+                        };
                         let fade_in = if slot.fade_in == 0 {
                             1.0
                         } else {
@@ -554,7 +626,26 @@ pub fn feed(
                         } else {
                             ((slot.clip_end - sample) as f32 / slot.fade_out as f32).min(1.0)
                         };
-                        let gain = slot.volume * fade_in * fade_out;
+                        let gain = slot
+                            .timed_fades
+                            .iter()
+                            .filter(|(range, _, _)| range.contains(&sample))
+                            .fold(
+                                slot.volume * fade_in * fade_out,
+                                |gain, (range, fade_in, fade_out)| {
+                                    let entry = if *fade_in == 0 {
+                                        1.0
+                                    } else {
+                                        ((sample - range.start) as f32 / *fade_in as f32).min(1.0)
+                                    };
+                                    let exit = if *fade_out == 0 {
+                                        1.0
+                                    } else {
+                                        ((range.end - sample) as f32 / *fade_out as f32).min(1.0)
+                                    };
+                                    gain * entry * exit
+                                },
+                            );
                         mix[offset] += frame[0] * gain;
                         mix[offset + 1] += frame[1] * gain;
                     }
@@ -1316,6 +1407,7 @@ mod tests {
         assert!(std::iter::from_fn(|| queue.pop()).all(|sample| sample == 0.0));
         let directory = tempfile::tempdir().unwrap();
         plan.sources.push(AudioSource {
+            timed_effects: Vec::new(),
             playback: crate::timeline::Playback::Forward,
             noise_reduction: false,
             fade_in_frames: 0,
@@ -1354,6 +1446,7 @@ mod tests {
                 let duration = (590.0_f64 / speed).floor() as u64;
                 let plan = Arc::new(AudioPlan {
                     sources: vec![AudioSource {
+                        timed_effects: Vec::new(),
                         playback: crate::timeline::Playback::Forward,
                         noise_reduction: false,
                         fade_in_frames: 0,
@@ -1425,6 +1518,7 @@ mod tests {
             let duration = (60.0 / speed) as u64;
             let plan = Arc::new(AudioPlan {
                 sources: vec![AudioSource {
+                    timed_effects: Vec::new(),
                     playback: crate::timeline::Playback::Forward,
                     noise_reduction: false,
                     fade_in_frames: 0,
@@ -1534,6 +1628,7 @@ mod tests {
     fn timeline_audio_plan_preserves_sources_and_clock() {
         let project = mixed_project();
         let source = |path: &str, start, volume| AudioSource {
+            timed_effects: Vec::new(),
             speed: 1.0,
             playback: crate::timeline::Playback::Forward,
             fade_in_frames: 0,
@@ -1622,6 +1717,7 @@ mod tests {
             let queue = Arc::new(AudioQueue::new());
             let plan = AudioPlan {
                 sources: vec![AudioSource {
+                    timed_effects: Vec::new(),
                     speed: 1.0,
                     playback: crate::timeline::Playback::Forward,
                     fade_in_frames: 0,
@@ -1836,6 +1932,7 @@ mod tests {
             let plan = Arc::new(AudioPlan {
                 sources: (0..clips)
                     .map(|index| AudioSource {
+                        timed_effects: Vec::new(),
                         speed: 1.0,
                         playback: crate::timeline::Playback::Forward,
                         fade_in_frames: 0,
@@ -1903,6 +2000,7 @@ mod tests {
         let plan = AudioPlan {
             sources: vec![
                 AudioSource {
+                    timed_effects: Vec::new(),
                     speed: 1.0,
                     playback: crate::timeline::Playback::Forward,
                     fade_in_frames: 0,
@@ -1915,6 +2013,7 @@ mod tests {
                     noise_reduction: false,
                 },
                 AudioSource {
+                    timed_effects: Vec::new(),
                     speed: 1.0,
                     playback: crate::timeline::Playback::Forward,
                     fade_in_frames: 0,
@@ -1927,6 +2026,7 @@ mod tests {
                     noise_reduction: false,
                 },
                 AudioSource {
+                    timed_effects: Vec::new(),
                     speed: 1.0,
                     playback: crate::timeline::Playback::Forward,
                     fade_in_frames: 0,
@@ -1969,6 +2069,7 @@ mod tests {
         let queue = Arc::new(AudioQueue::new());
         let plan = AudioPlan {
             sources: vec![AudioSource {
+                timed_effects: Vec::new(),
                 speed: 1.0,
                 playback: crate::timeline::Playback::Forward,
                 fade_in_frames: 0,
@@ -2029,6 +2130,7 @@ mod tests {
         let queue = Arc::new(AudioQueue::new());
         let plan = AudioPlan {
             sources: vec![AudioSource {
+                timed_effects: Vec::new(),
                 speed: 1.0,
                 playback: crate::timeline::Playback::Forward,
                 fade_in_frames: 0,
@@ -2101,6 +2203,7 @@ mod tests {
             let queue = Arc::new(AudioQueue::new());
             let plan = AudioPlan {
                 sources: vec![AudioSource {
+                    timed_effects: Vec::new(),
                     speed: 1.0,
                     playback: crate::timeline::Playback::Forward,
                     fade_in_frames: 0,
@@ -2244,6 +2347,7 @@ mod tests {
             for noise_reduction in [false, true] {
                 let duration = (120.0 / speed) as u64;
                 let source = AudioSource {
+                    timed_effects: Vec::new(),
                     path: path.clone(),
                     source_start: 30,
                     start: 7,
@@ -2262,6 +2366,7 @@ mod tests {
                 });
                 let forward = Arc::new(AudioPlan {
                     sources: vec![AudioSource {
+                        timed_effects: Vec::new(),
                         path: reversed_path.clone(),
                         source_start: 0,
                         playback: Playback::Forward,
@@ -2303,6 +2408,7 @@ mod tests {
             write_wav(&path, rate, 2, &samples);
             for fps in [(30, 1), (30000, 1001)] {
                 let source = AudioSource {
+                    timed_effects: Vec::new(),
                     speed: 1.0,
                     noise_reduction: false,
                     fade_in_frames: 0,
@@ -2380,6 +2486,7 @@ mod tests {
         write_wav(&path, RATE, CHANNELS as u16, &input);
         let dry = AudioPlan {
             sources: vec![AudioSource {
+                timed_effects: Vec::new(),
                 speed: 1.0,
                 path,
                 start: 3,
@@ -2440,6 +2547,7 @@ mod tests {
         assert!(AudioPlan::from_project(&project).sources.is_empty());
         let plan = Arc::new(AudioPlan {
             sources: vec![AudioSource {
+                timed_effects: Vec::new(),
                 speed: 1.0,
                 noise_reduction: true,
                 fade_in_frames: 0,
@@ -2655,6 +2763,7 @@ mod tests {
             );
             let plan = Arc::new(AudioPlan {
                 sources: vec![AudioSource {
+                    timed_effects: Vec::new(),
                     speed: 1.0,
                     playback: crate::timeline::Playback::Forward,
                     fade_in_frames: 0,
@@ -2707,6 +2816,7 @@ mod tests {
             .collect();
         write_wav(&stereo, 48_000, 2, &stereo_samples);
         let source = |path: &PathBuf, start, source_start, duration, volume| AudioSource {
+            timed_effects: Vec::new(),
             speed: 1.0,
             playback: crate::timeline::Playback::Forward,
             fade_in_frames: 0,
@@ -2729,6 +2839,39 @@ mod tests {
             end: 60,
             fps: (30, 1),
         })
+    }
+
+    #[test]
+    fn timed_fade_attenuates_only_its_target_track_and_range() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tone.wav");
+        write_wav(&path, 48_000, 2, &vec![8_192; 48_000 * 2]);
+        let mut value = serde_json::to_value(Project::new("Scoped fade")).unwrap();
+        value["media"] = serde_json::json!([{
+            "id": 1, "path": path, "kind": "audio", "duration_us": 1000000, "has_audio": true
+        }]);
+        for (track, id) in [(2, 1), (3, 2)] {
+            value["tracks"][track]["clips"] = serde_json::json!([{
+                "id": id, "start_frame": 0, "source_start_frame": 0, "duration_frames": 30,
+                "content": {"media": {"media_id": 1}}, "volume": 1.0, "muted": false
+            }]);
+        }
+        let baseline: Project = serde_json::from_value(value.clone()).unwrap();
+        value["effects_track"] = serde_json::json!([{
+            "id": 0, "start_frame": 10, "duration_frames": 10, "targets": [2],
+            "settings": {"fades": {"in_frames": 5, "out_frames": 0}}
+        }]);
+        let targeted: Project = serde_json::from_value(value).unwrap();
+        assert!(targeted.validate().is_ok());
+        let plan = Arc::new(AudioPlan::from_project(&targeted));
+        assert_eq!(plan.sources[0].timed_effects.len(), 1);
+        assert!(plan.sources[1].timed_effects.is_empty());
+        let baseline = play(&Arc::new(AudioPlan::from_project(&baseline)), 0, None);
+        let mixed = play(&plan, 0, None);
+        let sample = |frame: usize| frame * 1_600 * 2;
+        assert_eq!(mixed[..sample(10)], baseline[..sample(10)]);
+        assert!((mixed[sample(10)] * 2.0 - baseline[sample(10)]).abs() < 0.001);
+        assert_eq!(mixed[sample(20)..], baseline[sample(20)..]);
     }
 
     #[test]
@@ -2778,6 +2921,7 @@ mod tests {
         assert!(made.unwrap().success());
         let plan = AudioPlan {
             sources: vec![AudioSource {
+                timed_effects: Vec::new(),
                 speed: 1.0,
                 playback: crate::timeline::Playback::Forward,
                 fade_in_frames: 0,
@@ -2814,6 +2958,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(true));
         let plan = AudioPlan {
             sources: vec![AudioSource {
+                timed_effects: Vec::new(),
                 speed: 1.0,
                 playback: crate::timeline::Playback::Forward,
                 fade_in_frames: 0,
@@ -2848,6 +2993,7 @@ mod tests {
         for speed in [0.25, 0.5, 1.0, 1.5, 2.0, 4.0] {
             let plan = Arc::new(AudioPlan {
                 sources: vec![AudioSource {
+                    timed_effects: Vec::new(),
                     playback: crate::timeline::Playback::Forward,
                     speed,
                     noise_reduction: false,

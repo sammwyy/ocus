@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 pub(crate) enum Sidebar {
     Media,
     Effects,
+    SoundEffects,
     Transitions,
     Inspector,
 }
@@ -45,6 +46,7 @@ pub(crate) enum Sidebar {
 pub(crate) enum LibraryTab {
     Media,
     Effects,
+    SoundEffects,
     Transitions,
 }
 
@@ -343,6 +345,7 @@ pub(crate) struct UiState {
     tooltip_keys: Rc<RefCell<HashSet<(&'static str, u64)>>>,
     pub selected: Signal<Vec<ClipRef>>,
     pub selected_detail: Signal<Option<(ClipRef, ClipDetail)>>,
+    pub selected_timed_effect: Signal<Option<u64>>,
     pub selected_media: Signal<Option<u64>>,
     pub missing_media: Signal<HashSet<u64>>,
     pub program: Monitor,
@@ -524,6 +527,7 @@ impl UiState {
             tooltip_keys: Rc::new(RefCell::new(HashSet::new())),
             selected: Signal::new(Vec::new()),
             selected_detail: Signal::new(None),
+            selected_timed_effect: Signal::new(None),
             selected_media: Signal::new(None),
             missing_media: Signal::new(HashSet::new()),
             program: Monitor::new(),
@@ -913,6 +917,17 @@ impl UiState {
     fn refresh_after_edit(&self, status: &str) {
         self.cancel_numeric_drag();
         self.effect_drag.set(None);
+        if self.selected_timed_effect.peek().is_some_and(|id| {
+            !self
+                .editor
+                .borrow()
+                .project()
+                .timed_effects()
+                .iter()
+                .any(|effect| effect.id == id)
+        }) {
+            self.selected_timed_effect.set(None);
+        }
         if let Some((target, detail)) = self.selected_detail.peek() {
             let editor = self.editor.borrow();
             let present = editor
@@ -1875,6 +1890,7 @@ impl UiState {
 
     /// Replaces the clip selection; the last entry becomes the primary clip.
     pub fn select_clips(&self, mut selection: Vec<ClipRef>) {
+        self.selected_timed_effect.set(None);
         self.effect_drag.set(None);
         self.numeric_inputs.borrow_mut().clear();
         selection.retain(|(track_id, clip_id)| {
@@ -1967,6 +1983,7 @@ impl UiState {
     }
 
     pub fn select_media(&self, media_id: u64) {
+        self.selected_timed_effect.set(None);
         if self.selected_media.peek() == Some(media_id) && self.selected.peek().is_empty() {
             return;
         }
@@ -2178,6 +2195,7 @@ impl UiState {
                 .iter()
                 .filter(|range| range.kind != MediaKind::Image)
                 .map(|range| AudioSource {
+                    timed_effects: Vec::new(),
                     speed: 1.0,
                     playback: range.playback,
                     fade_in_frames: 0,
@@ -2740,6 +2758,7 @@ impl UiState {
         self.clear_recovery();
         *self.editor.borrow_mut() = Editor::new(project);
         self.clipboard.borrow_mut().clear();
+        self.selected_timed_effect.set(None);
     }
 
     pub fn new_project(&self) {
@@ -2772,6 +2791,32 @@ impl UiState {
         );
     }
 
+    pub(super) fn choose_timed_effect_file(
+        &self,
+        kind: crate::timeline::effects::EffectKind,
+        start: u64,
+    ) {
+        if self.busy.peek() {
+            return;
+        }
+        let Some(app) = self.app.borrow().clone() else {
+            return;
+        };
+        self.busy.set(true);
+        let state = self.clone();
+        app.spawn_background(
+            move || load_effect_file(kind, || pick_effect_file(kind)),
+            move |result| {
+                state.busy.set(false);
+                match result {
+                    Ok(Some(path)) => state.insert_timed_effect(kind, start, Some(path)),
+                    Ok(None) => {}
+                    Err(error) => state.status.set(error),
+                }
+            },
+        );
+    }
+
     pub fn choose_lut(&self, track_id: u64, clip_id: u64) {
         self.choose_effect_file(
             track_id,
@@ -2797,20 +2842,7 @@ impl UiState {
         let revision = self.revision.peek();
         let state = self.clone();
         app.spawn_background(
-            move || {
-                load_effect_file(kind, || {
-                    let (title, filter, extension) =
-                        if kind == crate::timeline::effects::EffectKind::CustomShader {
-                            ("Choose a WGSL effect", "WGSL shader", "wgsl")
-                        } else {
-                            ("Choose a color LUT", "Cube color LUT", "cube")
-                        };
-                    FileDialog::new()
-                        .set_title(title)
-                        .add_filter(filter, &[extension])
-                        .pick_file()
-                })
-            },
+            move || load_effect_file(kind, || pick_effect_file(kind)),
             move |result| state.finish_effect_file(revision, track_id, clip_id, kind, result),
         );
     }
@@ -3169,6 +3201,7 @@ impl UiState {
         if recovered {
             *self.editor.borrow_mut() = Editor::recovered(project);
             self.clipboard.borrow_mut().clear();
+            self.selected_timed_effect.set(None);
         } else {
             self.replace_project(project);
         }
@@ -4543,6 +4576,18 @@ fn import_summary(imported: usize, total: usize, errors: &[(PathBuf, String)]) -
     }
 }
 
+fn pick_effect_file(kind: crate::timeline::effects::EffectKind) -> Option<PathBuf> {
+    let (title, filter, extension) = if kind == crate::timeline::effects::EffectKind::CustomShader {
+        ("Choose a WGSL effect", "WGSL shader", "wgsl")
+    } else {
+        ("Choose a color LUT", "Cube color LUT", "cube")
+    };
+    FileDialog::new()
+        .set_title(title)
+        .add_filter(filter, &[extension])
+        .pick_file()
+}
+
 pub(super) fn load_effect_file(
     kind: crate::timeline::effects::EffectKind,
     pick: impl FnOnce() -> Option<PathBuf>,
@@ -5188,6 +5233,7 @@ mod tests {
         );
         let plan = AudioPlan {
             sources: vec![AudioSource {
+                timed_effects: Vec::new(),
                 speed: clip.speed,
                 playback: clip.playback,
                 fade_in_frames: 0,

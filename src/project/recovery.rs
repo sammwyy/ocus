@@ -91,7 +91,7 @@ fn write(dir: &Path, snapshot: Snapshot) -> io::Result<()> {
 }
 
 enum Message {
-    Write(Snapshot),
+    Write(Box<Snapshot>),
     Clear,
 }
 
@@ -112,7 +112,7 @@ impl Autosaver {
                 }
                 let writing = matches!(message, Message::Write(_));
                 let result = match message {
-                    Message::Write(snapshot) => write(&dir, snapshot),
+                    Message::Write(snapshot) => write(&dir, *snapshot),
                     Message::Clear => clear(&dir),
                 };
                 if writing || result.is_err() {
@@ -132,7 +132,11 @@ impl Autosaver {
     }
 
     pub fn write(&self, snapshot: Snapshot) {
-        let _ = self.sender.as_ref().unwrap().send(Message::Write(snapshot));
+        let _ = self
+            .sender
+            .as_ref()
+            .unwrap()
+            .send(Message::Write(Box::new(snapshot)));
     }
 
     pub fn clear(&self) {

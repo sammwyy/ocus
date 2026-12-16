@@ -11,9 +11,11 @@ use crate::media::MediaKind;
 use crate::project::interchange::Format;
 use crate::project::{Command, Project};
 use crate::settings::VideoTrackOrder;
-use crate::timeline::effects::{EffectCategory, EffectKind, compatible};
+use crate::timeline::effects::{
+    EffectCategory, EffectKind, TimedEffect, TimedEffectSettings, compatible,
+};
 use crate::timeline::{
-    ClipContent, Playback, SlideDirection, TrackKind, Transition, TransitionKind,
+    ClipContent, EFFECTS_TRACK_ID, Playback, SlideDirection, TrackKind, Transition, TransitionKind,
 };
 use creamui::core::{Key, Modifiers, Point};
 use creamui::platform::Key as PlatformKey;
@@ -29,6 +31,11 @@ pub(crate) enum Gesture {
     Trim {
         anchor: ClipRef,
         left: bool,
+    },
+    TimedEffect {
+        id: u64,
+        press_frame: u64,
+        edge: Option<bool>,
     },
     /// Pressed on a selected clip; becomes a move once the pointer travels.
     /// `click` is the frame to seek to if it is released without moving.
@@ -87,6 +94,10 @@ enum DropAction {
     ApplyEffect {
         target: ClipRef,
         kind: EffectKind,
+    },
+    InsertTimedEffect {
+        kind: EffectKind,
+        start: u64,
     },
     Insert {
         media_id: u64,
@@ -570,7 +581,13 @@ impl UiState {
             Action::MenuUp | Action::MenuDown | Action::MenuActivate => {}
             Action::Undo if !busy => self.undo(),
             Action::Redo if !busy => self.redo(),
-            Action::Delete if !busy => self.delete_selection(false),
+            Action::Delete if !busy => {
+                if let Some(id) = self.selected_timed_effect.peek() {
+                    self.remove_timed_effect(id);
+                } else {
+                    self.delete_selection(false);
+                }
+            }
             Action::RippleDelete if !busy => self.delete_selection(true),
             Action::SelectAll => self.select_all(),
             Action::Escape => {
@@ -582,7 +599,10 @@ impl UiState {
                 } else if self.menu.peek().is_some() {
                     self.close_menu();
                 } else if self.drag.peek().is_some()
-                    || matches!(*self.gesture.borrow(), Gesture::Trim { .. })
+                    || matches!(
+                        *self.gesture.borrow(),
+                        Gesture::Trim { .. } | Gesture::TimedEffect { .. }
+                    )
                 {
                     self.cancel_drag();
                 } else if self.title_gesture.borrow().is_some()
@@ -945,6 +965,11 @@ impl UiState {
     }
 
     pub fn click_gallery_effect(&self, kind: EffectKind) {
+        if kind.is_timed() {
+            self.status
+                .set("Drag the effect onto the Effects track".into());
+            return;
+        }
         let target = self.selected.peek().last().copied();
         if let Some(target) = target.filter(|target| {
             !self.busy.peek()
@@ -963,6 +988,55 @@ impl UiState {
 
     pub fn begin_transition_drag(&self, kind: TransitionKind, origin: Point) {
         *self.gesture.borrow_mut() = Gesture::Transition { kind, origin };
+    }
+
+    pub(super) fn select_timed_effect(&self, id: u64) {
+        creamui::reactive::batch(|| {
+            self.select_clip(None);
+            self.selected_media.set(None);
+            self.selected_timed_effect.set(Some(id));
+            self.sidebar.set(super::Sidebar::Inspector);
+        });
+    }
+
+    pub(super) fn remove_timed_effect(&self, id: u64) {
+        if self.edit(Command::SetTimedEffect { id, effect: None }) {
+            self.selected_timed_effect.set(None);
+        }
+    }
+
+    pub(super) fn insert_timed_effect(&self, kind: EffectKind, start: u64, path: Option<PathBuf>) {
+        let duration = self.frames_per_second_step();
+        let Some(settings) = TimedEffectSettings::new(kind, path, duration / 2) else {
+            return;
+        };
+        let effect = {
+            let editor = self.editor.borrow();
+            let project = editor.project();
+            let id = project
+                .timed_effects()
+                .last()
+                .map_or(0, |effect| effect.id.saturating_add(1));
+            TimedEffect {
+                id,
+                start_frame: start,
+                duration_frames: duration,
+                targets: project
+                    .tracks()
+                    .iter()
+                    .filter(|track| settings.accepts(track))
+                    .map(|track| track.id)
+                    .collect(),
+                settings,
+            }
+        };
+        let id = effect.id;
+        if self.edit(Command::SetTimedEffect {
+            id,
+            effect: Some(Box::new(effect)),
+        }) {
+            self.select_timed_effect(id);
+        }
     }
 
     pub fn end_effect_drag(&self) {
@@ -1036,11 +1110,12 @@ impl UiState {
 
     pub(super) fn timeline_geometry(&self, project: &Project) -> (Geometry, Vec<usize>) {
         let order = self.timeline_track_order(project);
-        let weights: Vec<_> = order
+        let mut weights: Vec<_> = order
             .iter()
             .map(|&index| &project.tracks()[index])
             .map(|track| lane_weight(track.kind, track.clips.iter().any(|clip| clip.linked_audio)))
             .collect();
+        weights.push(lane_weight(TrackKind::Effects, false));
         let geometry = Geometry::new(
             self.timeline_rect.get(),
             &weights,
@@ -1056,10 +1131,14 @@ impl UiState {
         let editor = self.editor.borrow();
         let project = editor.project();
         let (geometry, order) = self.timeline_geometry(project);
-        let row = order
-            .iter()
-            .position(|&i| project.tracks()[i].id == track_id)
-            .unwrap();
+        let row = if track_id == EFFECTS_TRACK_ID {
+            order.len()
+        } else {
+            order
+                .iter()
+                .position(|&i| project.tracks()[i].id == track_id)
+                .unwrap()
+        };
         let lane = geometry.lane_rect(row);
         lane.y + lane.height / 2.0
     }
@@ -1081,28 +1160,44 @@ impl UiState {
         };
         match drag.payload {
             DragPayload::Transition(kind) => {
-                let Some(lane) = geometry.clip_lane_at(drag.pointer) else {
-                    return Some(refuse("Drop on a video clip"));
+                let Some(lane) = geometry
+                    .clip_lane_at(drag.pointer)
+                    .filter(|lane| *lane < order.len())
+                else {
+                    return Some(refuse("Drop beside a cut in the Transitions lane"));
                 };
                 let track = &project.tracks()[order[lane]];
-                let Some(clip) = track.clips.iter().find(|clip| {
-                    pointer_frame >= clip.start_frame as f64
-                        && pointer_frame
-                            < clip.start_frame.saturating_add(clip.duration_frames) as f64
-                }) else {
-                    return Some(refuse("Drop on a video clip"));
+                if track.kind != TrackKind::Video
+                    || !geometry.transition_lane(lane).contains(drag.pointer)
+                {
+                    return Some(refuse("Drop beside a cut in the Transitions lane"));
+                }
+                let Some((cut, before, after)) = track
+                    .clips
+                    .windows(2)
+                    .filter_map(|pair| {
+                        let cut = geometry.x(pair[1].start_frame);
+                        ((drag.pointer.x - cut).abs() <= 28.0
+                            && project.can_transition_at(track.id, pair[1].id, false))
+                        .then_some((cut, &pair[0], &pair[1]))
+                    })
+                    .min_by(|left, right| {
+                        (left.0 - drag.pointer.x)
+                            .abs()
+                            .total_cmp(&(right.0 - drag.pointer.x).abs())
+                    })
+                else {
+                    return Some(refuse("Transitions need two adjacent videos"));
                 };
                 let reason = if self.busy.peek() {
                     Some("Wait for the current task to finish")
                 } else if track.locked {
                     Some("Track is locked")
-                } else if track.kind != TrackKind::Video {
-                    Some("Transitions require a video track")
                 } else {
                     None
                 };
-                let out =
-                    pointer_frame - clip.start_frame as f64 >= clip.duration_frames as f64 / 2.0;
+                let out = drag.pointer.x >= cut;
+                let clip = if out { before } else { after };
                 let name = match kind {
                     TransitionKind::Fade => "Fade",
                     TransitionKind::Dissolve => "Dissolve",
@@ -1131,7 +1226,30 @@ impl UiState {
                 })
             }
             DragPayload::Effect(kind) => {
-                let Some(lane) = geometry.clip_lane_at(drag.pointer) else {
+                if kind.is_timed() {
+                    if self.busy.peek() {
+                        return Some(refuse("Wait for the current task to finish"));
+                    }
+                    if geometry.clip_lane_at(drag.pointer) != Some(order.len()) {
+                        return Some(refuse("Drop on the Effects track"));
+                    }
+                    let start = geometry.frame(drag.pointer.x);
+                    return Some(DropPlan {
+                        ghosts: vec![Ghost {
+                            track_id: EFFECTS_TRACK_ID,
+                            start,
+                            duration: self.frames_per_second_step(),
+                            valid: true,
+                        }],
+                        label: format!("Add {}", kind.label()),
+                        valid: true,
+                        action: DropAction::InsertTimedEffect { kind, start },
+                    });
+                }
+                let Some(lane) = geometry
+                    .clip_lane_at(drag.pointer)
+                    .filter(|lane| *lane < order.len())
+                else {
                     return Some(refuse("Drop on a clip"));
                 };
                 let track = &project.tracks()[order[lane]];
@@ -1184,6 +1302,9 @@ impl UiState {
                     TrackKind::Video
                 };
                 let Some(lane) = geometry.nearest_lane(drag.pointer.y, |row| {
+                    if row >= order.len() {
+                        return false;
+                    }
                     let track = &project.tracks()[order[row]];
                     !track.locked && track.kind == wanted
                 }) else {
@@ -1253,7 +1374,9 @@ impl UiState {
                     .map(|(index, _)| index)
                     .collect();
                 let target = geometry
-                    .nearest_lane(drag.pointer.y, |row| same.contains(&order[row]))
+                    .nearest_lane(drag.pointer.y, |row| {
+                        order.get(row).is_some_and(|index| same.contains(index))
+                    })
                     .and_then(|row| same.iter().position(|index| *index == order[row]))?;
                 let from = same
                     .iter()
@@ -1354,6 +1477,13 @@ impl UiState {
                 self.select_clip(Some(target));
                 self.apply_effect(target, kind);
             }
+            DropAction::InsertTimedEffect { kind, start } => {
+                if matches!(kind, EffectKind::CustomShader | EffectKind::ColorLut) {
+                    self.choose_timed_effect_file(kind, start);
+                } else {
+                    self.insert_timed_effect(kind, start, None);
+                }
+            }
             DropAction::Insert {
                 media_id,
                 placement,
@@ -1377,11 +1507,14 @@ impl UiState {
             let editor = self.editor.borrow();
             let project = editor.project();
             let (geometry, order) = self.timeline_geometry(project);
-            geometry.in_lanes(point).then(|| {
-                let lane = geometry.lane_at(point.y).unwrap_or(0);
-                let track_id = project.tracks()[order[lane]].id;
-                (track_id, geometry.frame_at(point.x).max(0.0).round() as u64)
-            })
+            geometry
+                .in_lanes(point)
+                .then(|| {
+                    let lane = geometry.lane_at(point.y).unwrap_or(0);
+                    let track_id = project.tracks()[*order.get(lane)?].id;
+                    Some((track_id, geometry.frame_at(point.x).max(0.0).round() as u64))
+                })
+                .flatten()
         };
         self.import_paths(paths, placement);
     }
@@ -2323,6 +2456,7 @@ impl UiState {
                     (TrackKind::Audio, true) => "Unmute track",
                     (TrackKind::Video, false) => "Hide track",
                     (TrackKind::Video, true) => "Show track",
+                    (TrackKind::Effects, _) => return Vec::new(),
                 },
                 if track.kind == TrackKind::Audio {
                     Glyph::Volume
@@ -2399,7 +2533,7 @@ impl UiState {
         let Some(track_index) = geometry
             .lane_at(point.y)
             .filter(|_| point.y >= geometry.top())
-            .map(|row| order[row])
+            .and_then(|row| order.get(row).copied())
         else {
             return;
         };
@@ -2587,7 +2721,9 @@ impl UiState {
                 let group: Vec<_> = EffectKind::ALL
                     .into_iter()
                     .filter(|kind| {
-                        kind.categories().contains(&category) && compatible(*kind, resolved).is_ok()
+                        !kind.is_timed()
+                            && kind.categories().contains(&category)
+                            && compatible(*kind, resolved).is_ok()
                     })
                     .map(|kind| {
                         let applied = clip.effect_stack.contains(&kind);
@@ -2630,7 +2766,7 @@ impl UiState {
                             "",
                             MenuCommand::Transition(target, kind, out),
                         )
-                        .enabled(!blocked)
+                        .enabled(!blocked && project.can_transition_at(target.0, target.1, out))
                     })
                 })
                 .collect();
@@ -3021,15 +3157,16 @@ mod tests {
                 menu_entry(&entries, label);
             }
             assert!(!menu_entry(&entries, "Paste at playhead").enabled);
-            let effects = &menu_entry(&entries, "Add effect").children;
-            assert_eq!(
-                effects.iter().any(|e| e.label == "Sepia"),
-                kind != MediaKind::Audio
-            );
-            assert_eq!(
-                effects.iter().any(|e| e.label == "Fades"),
-                kind != MediaKind::Image
-            );
+            let effects = entries.iter().find(|e| e.label == "Add effect");
+            assert_eq!(effects.is_some(), kind != MediaKind::Image);
+            if let Some(effects) = effects {
+                assert!(
+                    !effects
+                        .children
+                        .iter()
+                        .any(|e| e.label == "Sepia" || e.label == "Fades")
+                );
+            }
             assert_eq!(
                 entries.iter().any(|e| e.label == "Reverse"),
                 kind != MediaKind::Image
@@ -3052,8 +3189,11 @@ mod tests {
                 locked: true
             }));
             let locked = state.clip_menu_entries(target, true);
-            for label in ["Cut", "Duplicate", "Delete", "Add effect"] {
+            for label in ["Cut", "Duplicate", "Delete"] {
                 assert!(!menu_entry(&locked, label).enabled, "{kind:?}: {label}");
+            }
+            if effects.is_some() {
+                assert!(!menu_entry(&locked, "Add effect").enabled);
             }
             assert!(menu_entry(&locked, "Copy").enabled);
         }
@@ -3115,12 +3255,12 @@ mod tests {
             .unwrap();
         state.open_menu(Point::default(), "Clip", entries);
         state.open_submenu(vec![add]);
-        let sepia = state.menu.peek().unwrap().entries[add]
+        let reverse = state.menu.peek().unwrap().entries[add]
             .children
             .iter()
-            .position(|e| e.label == "Sepia")
+            .position(|e| e.label == "Reverse")
             .unwrap();
-        for _ in 0..sepia - 1 {
+        while state.menu.peek().unwrap().focused != Some(reverse) {
             state.run(Action::MenuDown);
         }
         state.run(Action::MenuActivate);
@@ -3132,19 +3272,15 @@ mod tests {
                 .unwrap()
                 .clip
                 .effect_stack,
-            [EffectKind::Sepia]
+            [EffectKind::Reverse]
         );
         state.undo();
         assert_eq!(state.editor.borrow().project(), &before);
         state.redo();
         assert_eq!(state.editor.borrow().project(), &after);
         let entries = state.clip_menu_entries(target, false);
-        let sepia = menu_entry(&menu_entry(&entries, "Add effect").children, "Sepia");
-        assert!(sepia.checked && !sepia.enabled);
-        state.run_menu(MenuCommand::ApplyEffect(
-            target,
-            EffectKind::ColorCorrection,
-        ));
+        let reverse = menu_entry(&menu_entry(&entries, "Add effect").children, "Reverse");
+        assert!(reverse.checked && !reverse.enabled);
         state.run_menu(MenuCommand::Speed(target, 2.0));
         let before = state.editor.borrow().project().clone();
         let entries = state.clip_menu_entries(target, false);
@@ -3238,6 +3374,8 @@ mod tests {
         );
         state.run_menu(MenuCommand::ReverseClip(target));
         assert!(menu_entry(&state.clip_menu_entries(target, false), "Reverse").checked);
+        state.insert_media(1);
+        state.select_clip(Some(target));
         let entries = state.clip_menu_entries(target, false);
         state.run_menu(
             menu_entry(
@@ -4003,7 +4141,7 @@ mod tests {
     }
 
     #[test]
-    fn effect_drop_targets_clips_and_restores_everything_in_one_undo() {
+    fn effect_drop_targets_effects_lane_and_restores_everything_in_one_undo() {
         let state = UiState::new();
         state.timeline_rect.set(Rect {
             x: 0.0,
@@ -4023,7 +4161,7 @@ mod tests {
         let (geometry, _) = state.timeline_geometry(state.editor.borrow().project());
         let pointer = Point {
             x: geometry.left() + 10.0 * geometry.pixels_per_frame(),
-            y: state.test_lane_center(target.0),
+            y: state.test_lane_center(EFFECTS_TRACK_ID),
         };
         let before = state.editor.borrow().project().clone();
         state.select_clip(None);
@@ -4039,62 +4177,53 @@ mod tests {
         state.drag_pointer(pointer);
         let plan = state.drop_plan().unwrap();
         assert!(plan.valid, "{}", plan.label);
-        assert_eq!(plan.label, "Apply Sepia");
+        assert!(matches!(
+            plan.action,
+            DropAction::InsertTimedEffect {
+                kind: EffectKind::Sepia,
+                start: 10
+            }
+        ));
         assert_eq!(plan.ghosts.len(), 1);
-        assert_eq!(plan.ghosts[0].track_id, target.0);
+        assert_eq!(plan.ghosts[0].track_id, EFFECTS_TRACK_ID);
         state.end_effect_drag();
-        assert_eq!(state.primary_clip(), Some(target));
+        assert_eq!(state.selected_timed_effect.peek(), Some(0));
         assert!(state.sidebar.peek() == super::super::state::Sidebar::Inspector);
-        assert_eq!(
-            state
-                .editor
-                .borrow()
-                .project()
-                .effect_target(target.0, target.1)
-                .unwrap()
-                .clip
-                .effect_stack,
-            [EffectKind::Sepia]
-        );
         let after = state.editor.borrow().project().clone();
+        let effect = &after.timed_effects()[0];
+        assert_eq!(effect.settings.kind(), EffectKind::Sepia);
+        assert_eq!(effect.targets, [0, 1]);
+        assert_eq!(effect.start_frame, 10);
+        assert_eq!(effect.duration_frames, 30);
         state.undo();
         assert_eq!(state.editor.borrow().project(), &before);
         state.redo();
         assert_eq!(state.editor.borrow().project(), &after);
 
-        for (kind, expected) in [
-            (EffectKind::Sepia, "already applied"),
-            (EffectKind::NoiseReduction, "incompatible"),
-        ] {
+        for kind in [EffectKind::Sepia, EffectKind::NoiseReduction] {
             state.drag.set(Some(DragState {
                 payload: DragPayload::Effect(kind),
-                pointer,
+                pointer: Point {
+                    y: state.test_lane_center(target.0),
+                    ..pointer
+                },
             }));
             let plan = state.drop_plan().unwrap();
             assert!(!plan.valid);
-            assert!(plan.label.contains(expected), "{}", plan.label);
-            assert!(!plan.ghosts[0].valid);
+            assert_eq!(plan.label, "Drop on the Effects track");
             state.finish_drag();
             assert_eq!(state.editor.borrow().project(), &after);
         }
-        assert!(state.edit(Command::SetTrackLocked {
-            track_id: target.0,
-            locked: true
-        }));
+        state.busy.set(true);
         state.drag.set(Some(DragState {
             payload: DragPayload::Effect(EffectKind::Mask),
             pointer,
         }));
         let plan = state.drop_plan().unwrap();
         assert!(!plan.valid);
-        assert!(
-            plan.label.to_lowercase().contains("locked"),
-            "{}",
-            plan.label
-        );
-        let locked = state.editor.borrow().project().clone();
+        assert!(plan.label.contains("Wait"), "{}", plan.label);
         state.finish_drag();
-        assert_eq!(state.editor.borrow().project(), &locked);
+        assert_eq!(state.editor.borrow().project(), &after);
     }
 
     #[test]
@@ -4107,15 +4236,30 @@ mod tests {
                 width: 1128.0,
                 height: 400.0,
             });
-            assert!(state.add_title());
-            let target = state.primary_clip().unwrap();
-            let (geometry, _) = state.timeline_geometry(state.editor.borrow().project());
-            let clip = state.editor.borrow().project().tracks()[0].clips[0].clone();
+            assert!(state.edit(Command::ImportMedia(Media {
+                id: 1,
+                path: "cut.mp4".into(),
+                kind: MediaKind::Video,
+                duration_us: Some(1_000_000),
+                has_audio: false,
+            })));
+            state.insert_media(1);
+            let first = state.primary_clip().unwrap();
+            state.insert_media(1);
+            let second = state.primary_clip().unwrap();
+            let target = if out { first } else { second };
+            let (geometry, order) = state.timeline_geometry(state.editor.borrow().project());
+            let row = {
+                let editor = state.editor.borrow();
+                order
+                    .iter()
+                    .position(|&index| editor.project().tracks()[index].id == target.0)
+                    .unwrap()
+            };
+            let band = geometry.transition_lane(row);
             let pointer = Point {
-                x: geometry.left()
-                    + (clip.duration_frames as f32 * if out { 0.75 } else { 0.25 })
-                        * geometry.pixels_per_frame(),
-                y: state.test_lane_center(target.0),
+                x: geometry.x(30) + if out { 8.0 } else { -8.0 },
+                y: band.y + band.height / 2.0,
             };
             let before = state.editor.borrow().project().clone();
             state.begin_transition_drag(TransitionKind::Dissolve, Point { x: 0.0, y: 0.0 });
@@ -4132,7 +4276,11 @@ mod tests {
             );
             state.end_effect_drag();
             let project = state.editor.borrow().project().clone();
-            let clip = &project.tracks()[0].clips[0];
+            let clip = project.tracks()[0]
+                .clips
+                .iter()
+                .find(|clip| clip.id == target.1)
+                .unwrap();
             let transition = if out {
                 clip.transition_out.as_ref()
             } else {
@@ -4195,7 +4343,7 @@ mod tests {
         }));
         let plan = state.drop_plan().unwrap();
         assert!(!plan.valid);
-        assert!(plan.label.contains("video track"));
+        assert!(plan.label.contains("Transitions lane"));
     }
 
     #[test]
@@ -4247,14 +4395,14 @@ mod tests {
     }
 
     #[test]
-    fn gallery_click_requires_a_valid_selected_clip() {
+    fn source_effect_gallery_click_requires_a_valid_selected_clip() {
         let state = UiState::new();
-        state.click_gallery_effect(EffectKind::Sepia);
+        state.click_gallery_effect(EffectKind::Reverse);
         assert_eq!(state.status.peek(), "Select a clip or drag onto one");
         assert!(!state.editor.borrow().can_undo());
         assert!(state.add_title());
         let before = state.editor.borrow().project().clone();
-        state.click_gallery_effect(EffectKind::Sepia);
+        state.click_gallery_effect(EffectKind::Reverse);
         assert_eq!(state.status.peek(), "Select a clip or drag onto one");
         assert_eq!(state.editor.borrow().project(), &before);
     }

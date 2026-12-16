@@ -1,5 +1,6 @@
 use crate::media::{Media, MediaKind};
-use crate::timeline::{ClipContent, Marker, Playback, Track, TrackKind};
+use crate::timeline::effects::TimedEffect;
+use crate::timeline::{ClipContent, EFFECTS_TRACK_ID, Marker, Playback, Track, TrackKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -19,6 +20,8 @@ pub struct Project {
     settings: VideoSettings,
     media: Vec<Media>,
     tracks: Vec<Track>,
+    #[serde(default)]
+    effects_track: Option<Vec<TimedEffect>>,
     /// Sequence markers in ascending frame order, at most one per frame.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     markers: Vec<Marker>,
@@ -96,6 +99,7 @@ impl Project {
             settings: VideoSettings::default(),
             media: Vec::new(),
             tracks,
+            effects_track: Some(Vec::new()),
             markers: Vec::new(),
             last_export: None,
         }
@@ -115,6 +119,50 @@ impl Project {
 
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
+    }
+
+    pub fn timed_effects(&self) -> &[TimedEffect] {
+        self.effects_track.as_deref().unwrap_or_default()
+    }
+
+    pub fn can_transition_at(&self, track_id: u64, clip_id: u64, out: bool) -> bool {
+        let Some(track) = self
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id && track.kind == TrackKind::Video)
+        else {
+            return false;
+        };
+        let Some(index) = track.clips.iter().position(|clip| clip.id == clip_id) else {
+            return false;
+        };
+        let pair = if out {
+            track.clips.get(index..index + 2)
+        } else {
+            index
+                .checked_sub(1)
+                .and_then(|index| track.clips.get(index..index + 2))
+        };
+        pair.is_some_and(|pair| {
+            pair[0].start_frame.checked_add(pair[0].duration_frames) == Some(pair[1].start_frame)
+                && pair.iter().all(|clip| matches!(clip.content, ClipContent::Media { media_id }
+                    if self.media.iter().any(|media| media.id == media_id && media.kind == MediaKind::Video)))
+        })
+    }
+
+    fn valid_timed_effect(&self, effect: &TimedEffect) -> bool {
+        effect.duration_frames > 0
+            && effect
+                .start_frame
+                .checked_add(effect.duration_frames)
+                .is_some()
+            && effect.settings.valid()
+            && effect.targets.iter().copied().collect::<HashSet<_>>().len() == effect.targets.len()
+            && effect.targets.iter().all(|id| {
+                self.tracks
+                    .iter()
+                    .any(|track| track.id == *id && effect.settings.accepts(track))
+            })
     }
 
     pub fn markers(&self) -> &[Marker] {
@@ -174,7 +222,21 @@ impl Project {
         }
         let mut track_ids = HashSet::new();
         let mut clip_ids = HashSet::new();
+        if self
+            .timed_effects()
+            .windows(2)
+            .any(|pair| pair[0].id >= pair[1].id)
+            || self
+                .timed_effects()
+                .iter()
+                .any(|effect| !self.valid_timed_effect(effect))
+        {
+            return Err("Invalid Effects track entry".into());
+        }
         for track in &self.tracks {
+            if track.id == EFFECTS_TRACK_ID || track.kind == TrackKind::Effects {
+                return Err("The Effects track cannot contain clips".into());
+            }
             if track.subtitles
                 && (track.kind != TrackKind::Video
                     || track

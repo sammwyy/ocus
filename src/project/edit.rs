@@ -58,6 +58,10 @@ pub(crate) fn split_tracks(
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    SetTimedEffect {
+        id: u64,
+        effect: Option<Box<crate::timeline::effects::TimedEffect>>,
+    },
     RemoveAllEffects {
         track_id: u64,
         clip_id: u64,
@@ -224,6 +228,10 @@ pub enum Command {
     RippleDeleteSelection(Vec<(u64, u64)>),
     RemoveSilences(Vec<(u64, u64)>),
     ReplaceTracks(Vec<Track>),
+    ReplaceTracksAndEffects {
+        tracks: Vec<Track>,
+        effects: Vec<crate::timeline::effects::TimedEffect>,
+    },
     AddMarker(u64),
     RemoveMarker(u64),
 }
@@ -1159,22 +1167,47 @@ impl Editor {
                 target_track_id,
                 ..
             } => editable(*track_id) && editable(*target_track_id),
-            Command::ReplaceTracks(tracks) => self
-                .project
-                .tracks
-                .iter()
-                .filter(|track| track.locked)
-                .all(|old| {
-                    tracks.iter().any(|new| {
-                        new.id == old.id && new.kind == old.kind && new.clips == old.clips
+            Command::ReplaceTracks(tracks) | Command::ReplaceTracksAndEffects { tracks, .. } => {
+                self.project
+                    .tracks
+                    .iter()
+                    .filter(|track| track.locked)
+                    .all(|old| {
+                        tracks.iter().any(|new| {
+                            new.id == old.id && new.kind == old.kind && new.clips == old.clips
+                        })
                     })
-                }),
+            }
             _ => true,
         };
         if !allowed {
             return None;
         }
         match command {
+            Command::SetTimedEffect { id, effect } => {
+                if effect.as_ref().is_some_and(|effect| {
+                    effect.id != id || !self.project.valid_timed_effect(effect)
+                }) {
+                    return None;
+                }
+                let effects = self.project.effects_track.get_or_insert_with(Vec::new);
+                let index = effects.binary_search_by_key(&id, |effect| effect.id);
+                let previous = match (index, effect) {
+                    (Ok(index), Some(effect)) if effects[index] != *effect => {
+                        Some(Box::new(std::mem::replace(&mut effects[index], *effect)))
+                    }
+                    (Ok(index), None) => Some(Box::new(effects.remove(index))),
+                    (Err(index), Some(effect)) => {
+                        effects.insert(index, *effect);
+                        None
+                    }
+                    _ => return None,
+                };
+                Some(Command::SetTimedEffect {
+                    id,
+                    effect: previous,
+                })
+            }
             Command::RemoveAllEffects { track_id, clip_id } => {
                 let effects = self
                     .project
@@ -1654,12 +1687,28 @@ impl Editor {
                 if self.project.tracks == tracks {
                     return None;
                 }
+                let mut effects = self.project.timed_effects().to_vec();
+                for effect in &mut effects {
+                    effect.targets.retain(|id| {
+                        tracks
+                            .iter()
+                            .any(|track| track.id == *id && effect.settings.accepts(track))
+                    });
+                }
+                self.execute(Command::ReplaceTracksAndEffects { tracks, effects })
+            }
+            Command::ReplaceTracksAndEffects { tracks, effects } => {
                 let original = std::mem::replace(&mut self.project.tracks, tracks);
+                let previous = self.project.effects_track.replace(effects);
                 if self.project.validate().is_err() {
                     self.project.tracks = original;
+                    self.project.effects_track = previous;
                     return None;
                 }
-                Some(Command::ReplaceTracks(original))
+                Some(Command::ReplaceTracksAndEffects {
+                    tracks: original,
+                    effects: previous.unwrap_or_default(),
+                })
             }
             Command::Split {
                 track_id,
@@ -2101,6 +2150,8 @@ impl Editor {
                 if transition
                     .as_ref()
                     .is_some_and(|value| value.duration_frames == 0)
+                    || transition.is_some()
+                        && !self.project.can_transition_at(track_id, clip_id, true)
                 {
                     return None;
                 }
@@ -2130,6 +2181,8 @@ impl Editor {
                 if transition
                     .as_ref()
                     .is_some_and(|value| value.duration_frames == 0)
+                    || transition.is_some()
+                        && !self.project.can_transition_at(track_id, clip_id, false)
                 {
                     return None;
                 }
@@ -2561,6 +2614,66 @@ mod tests {
         assert_eq!(editor.project(), &locked);
     }
     use super::*;
+
+    #[test]
+    fn timed_effect_commands_validate_track_ids_and_restore_timing_and_targets() {
+        use crate::timeline::effects::{TimedEffect, TimedEffectSettings};
+
+        let mut editor = Editor::new(Project::new("Timed effects"));
+        let before = editor.project().clone();
+        let effect = TimedEffect {
+            id: 12,
+            start_frame: 4,
+            duration_frames: 8,
+            targets: vec![0, 1],
+            settings: TimedEffectSettings::ColorCorrection(Default::default()),
+        };
+        let set = |effect: TimedEffect| Command::SetTimedEffect {
+            id: 12,
+            effect: Some(Box::new(effect)),
+        };
+        for invalid in [
+            TimedEffect {
+                targets: vec![2],
+                ..effect.clone()
+            },
+            TimedEffect {
+                targets: vec![0, 0],
+                ..effect.clone()
+            },
+            TimedEffect {
+                targets: vec![100],
+                ..effect.clone()
+            },
+            TimedEffect {
+                duration_frames: 0,
+                ..effect.clone()
+            },
+            TimedEffect {
+                start_frame: u64::MAX,
+                ..effect.clone()
+            },
+        ] {
+            assert!(!editor.apply(set(invalid)));
+        }
+        assert_eq!(editor.project(), &before);
+        assert!(editor.apply(set(effect.clone())));
+        let updated = TimedEffect {
+            start_frame: 5,
+            duration_frames: 6,
+            targets: vec![1],
+            ..effect.clone()
+        };
+        assert!(editor.apply(set(updated.clone())));
+        assert_eq!(
+            editor.project().timed_effects(),
+            std::slice::from_ref(&updated)
+        );
+        assert!(editor.undo());
+        assert_eq!(editor.project().timed_effects(), &[effect]);
+        assert!(editor.redo());
+        assert_eq!(editor.project().timed_effects(), &[updated]);
+    }
 
     fn speed_project() -> Project {
         let mut value = serde_json::to_value(Project::new("Speed")).unwrap();
@@ -4349,14 +4462,21 @@ mod tests {
         use crate::timeline::{SlideDirection, TransitionKind};
         let mut editor = Editor::new(Project::new("Out transitions"));
         let clip: Clip = serde_json::from_value(serde_json::json!({
-            "id": 1, "start_frame": 0, "source_start_frame": 0,
-            "duration_frames": 10, "content": {"title": Title::default()},
+            "id": 1, "start_frame": 10, "source_start_frame": 0,
+            "duration_frames": 10, "content": {"media":{"media_id":1}},
             "volume": 1.0, "muted": false
         }))
         .unwrap();
+        assert!(editor.apply(Command::ImportMedia(Media {
+            id: 1,
+            path: "cut.mp4".into(),
+            kind: MediaKind::Video,
+            duration_us: Some(1_000_000),
+            has_audio: false,
+        })));
         assert!(editor.apply(Command::InsertClip {
             track_id: 0,
-            clip: Box::new(clip)
+            clip: Box::new(clip.clone())
         }));
         let transition = Transition {
             kind: TransitionKind::Slide,
@@ -4372,11 +4492,22 @@ mod tests {
             duration_frames: 0,
             ..transition.clone()
         }))));
+        assert!(!editor.apply(set(Some(transition.clone()))));
+        for (id, start_frame) in [(3, 0), (4, 20)] {
+            assert!(editor.apply(Command::InsertClip {
+                track_id: 0,
+                clip: Box::new(Clip {
+                    id,
+                    start_frame,
+                    ..clip.clone()
+                })
+            }));
+        }
         assert!(editor.apply(set(Some(transition.clone()))));
         assert!(!editor.apply(set(Some(transition.clone()))));
         assert!(editor.undo());
         assert!(
-            editor.project().tracks()[0].clips[0]
+            editor.project().tracks()[0].clips[1]
                 .transition_out
                 .is_none()
         );
@@ -4390,14 +4521,14 @@ mod tests {
         assert!(editor.apply(Command::Split {
             track_id: 0,
             clip_id: 1,
-            at_frame: 5,
+            at_frame: 15,
             new_id: 2
         }));
         let clips = &editor.project().tracks()[0].clips;
-        assert_eq!(clips[0].transition, Some(transition.clone()));
-        assert!(clips[0].transition_out.is_none());
-        assert!(clips[1].transition.is_none());
-        assert_eq!(clips[1].transition_out, Some(transition.clone()));
+        assert_eq!(clips[1].transition, Some(transition.clone()));
+        assert!(clips[1].transition_out.is_none());
+        assert!(clips[2].transition.is_none());
+        assert_eq!(clips[2].transition_out, Some(transition.clone()));
         assert!(editor.undo());
         assert_eq!(editor.project(), &before);
         assert!(editor.redo());
@@ -4417,14 +4548,21 @@ mod tests {
         use crate::timeline::{Transition, TransitionKind};
         let mut editor = Editor::new(Project::new("Transitions"));
         let clip: Clip = serde_json::from_value(serde_json::json!({
-            "id": 1, "start_frame": 0, "source_start_frame": 0,
-            "duration_frames": 10, "content": {"title": Title::default()},
+            "id": 1, "start_frame": 10, "source_start_frame": 0,
+            "duration_frames": 10, "content": {"media":{"media_id":1}},
             "volume": 1.0, "muted": false
         }))
         .unwrap();
+        assert!(editor.apply(Command::ImportMedia(Media {
+            id: 1,
+            path: "cut.mp4".into(),
+            kind: MediaKind::Video,
+            duration_us: Some(1_000_000),
+            has_audio: false,
+        })));
         assert!(editor.apply(Command::InsertClip {
             track_id: 0,
-            clip: Box::new(clip)
+            clip: Box::new(clip.clone())
         }));
         let transition = Some(Transition {
             direction: Default::default(),
@@ -4441,25 +4579,34 @@ mod tests {
             kind: TransitionKind::Fade,
             duration_frames: 0
         }))));
+        assert!(!editor.apply(set(transition.clone())));
+        assert!(editor.apply(Command::InsertClip {
+            track_id: 0,
+            clip: Box::new(Clip {
+                id: 3,
+                start_frame: 0,
+                ..clip
+            })
+        }));
         assert!(editor.apply(set(transition.clone())));
         assert!(!editor.apply(set(transition.clone())));
         assert!(editor.undo());
-        assert!(editor.project().tracks()[0].clips[0].transition.is_none());
+        assert!(editor.project().tracks()[0].clips[1].transition.is_none());
         assert!(editor.redo());
-        assert_eq!(editor.project().tracks()[0].clips[0].transition, transition);
+        assert_eq!(editor.project().tracks()[0].clips[1].transition, transition);
         assert!(editor.apply(set(None)));
         assert!(editor.undo());
         assert!(editor.apply(Command::Split {
             track_id: 0,
             clip_id: 1,
-            at_frame: 5,
+            at_frame: 15,
             new_id: 2
         }));
-        assert_eq!(editor.project().tracks()[0].clips[0].transition, transition);
-        assert!(editor.project().tracks()[0].clips[1].transition.is_none());
+        assert_eq!(editor.project().tracks()[0].clips[1].transition, transition);
+        assert!(editor.project().tracks()[0].clips[2].transition.is_none());
         assert!(editor.undo());
         assert!(editor.redo());
-        assert!(editor.project().tracks()[0].clips[1].transition.is_none());
+        assert!(editor.project().tracks()[0].clips[2].transition.is_none());
         assert!(editor.apply(Command::Move {
             track_id: 0,
             target_track_id: 1,

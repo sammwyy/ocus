@@ -3,8 +3,8 @@ use super::controls::{
     Scrubber, TITLE, Thumb, VIDEO, ZoomSlider, accent, accent_button, background, border, chip,
     enabled_chip, faint, fit, glyph, heading, icon_button, kind_color, list_row, media_item,
     menu_row, muted, numeric_row, numeric_row_preview, panel, panel_raised, play_button,
-    secondary_button, segment, short_duration, sized_icon_button, surface, surface_hover, text,
-    text_color, timecode, tool_button, with_help,
+    secondary_button, short_duration, sized_icon_button, surface, surface_hover, text, text_color,
+    timecode, tool_button, with_help,
 };
 use super::edits::ClipRef;
 use super::interaction::{Action, BarMenu, DragPayload, MenuState};
@@ -25,8 +25,8 @@ use crate::project::{Command, Project};
 use crate::settings::{ThemeMode, VideoTrackOrder};
 use crate::timeline::effects::{EffectCategory, EffectKind};
 use crate::timeline::{
-    Clip, ClipContent, ColorAdjust, Mask, MaskShape, Playback, SlideDirection, Title, Track,
-    TrackKind, Transform, Transition, TransitionKind,
+    Clip, ClipContent, ColorAdjust, EFFECTS_TRACK_ID, Mask, MaskShape, Playback, SlideDirection,
+    Title, Track, TrackKind, Transform, Transition, TransitionKind,
 };
 use creamui::core::layout::{Dimension, Style};
 use creamui::core::{Painter, Point, Rect, TextAlign, Widget};
@@ -405,6 +405,13 @@ fn set_slide_direction(state: &UiState, out: bool, direction: SlideDirection) {
 
 fn transition_row(state: &UiState, clip: &Clip, busy: bool, out: bool) -> BoxedWidget {
     let transition = clip_transition(clip, out);
+    let has_cut = state.primary_clip().is_some_and(|(track_id, clip_id)| {
+        state
+            .editor
+            .borrow()
+            .project()
+            .can_transition_at(track_id, clip_id, out)
+    });
     let current = transition.map(|transition| transition.kind);
     let mut choices = Flex::row().gap(2.0).align(Align::Center).child(Box::new(
         Flex::row()
@@ -442,9 +449,13 @@ fn transition_row(state: &UiState, clip: &Clip, busy: bool, out: bool) -> BoxedW
         ),
     ] {
         choices = choices.child(with_help(
-            chip(label, current == kind, state, move |state| {
-                set_transition_kind(state, out, kind)
-            }),
+            enabled_chip(
+                label,
+                current == kind,
+                !busy && (has_cut || kind.is_none()),
+                state,
+                move |state| set_transition_kind(state, out, kind),
+            ),
             Help::new(help),
             state,
         ));
@@ -2867,89 +2878,86 @@ fn gallery_effects(query: &str, category: EffectCategory) -> Vec<EffectKind> {
         .collect()
 }
 
-fn effects_gallery(state: &UiState, width: f32) -> BoxedWidget {
+fn effects_gallery(state: &UiState, width: f32, category: EffectCategory) -> BoxedWidget {
     let query = state.effect_query.value();
-    let mut groups = Vec::new();
-    for (category, label) in [
-        (EffectCategory::Video, "Video effects"),
-        (EffectCategory::Audio, "Audio effects"),
-    ] {
-        let mut rows = vec![heading(label, muted(), 11.0)];
-        for kind in gallery_effects(&query, category) {
-            let icon = match kind {
-                EffectKind::Reverse => Glyph::Reverse,
-                EffectKind::FreezeFrame => Glyph::Freeze,
-                EffectKind::Speed => Glyph::StepForward,
-                EffectKind::Fades => Glyph::Volume,
-                EffectKind::NoiseReduction => Glyph::Music,
-                EffectKind::Stabilization => Glyph::Expand,
-                EffectKind::Mask => Glyph::Picture,
-                EffectKind::CustomShader | EffectKind::ColorLut => Glyph::Document,
-                _ => Glyph::Film,
-            };
-            let (click, start, drag, end) =
-                (state.clone(), state.clone(), state.clone(), state.clone());
-            let row = RawButton::new(
-                Style::default()
-                    .size(width - 26.0, 42.0)
-                    .flex_row()
-                    .gap(8.0)
-                    .padding_all(8.0),
-                move || click.click_gallery_effect(kind),
-            )
-            .with_drag_start(move |point, rect| {
-                start.begin_effect_drag(
-                    kind,
-                    Point {
-                        x: point.x + rect.x,
-                        y: point.y + rect.y,
-                    },
-                )
-            })
-            .with_drag(move |point, rect| {
-                drag.drag_pointer(Point {
+    let label = match category {
+        EffectCategory::Video => "Video Effects",
+        EffectCategory::Audio => "Sound Effects",
+    };
+    let mut rows = Vec::new();
+    for kind in gallery_effects(&query, category) {
+        let icon = match kind {
+            EffectKind::Reverse => Glyph::Reverse,
+            EffectKind::FreezeFrame => Glyph::Freeze,
+            EffectKind::Speed => Glyph::StepForward,
+            EffectKind::Fades => Glyph::Volume,
+            EffectKind::NoiseReduction => Glyph::Music,
+            EffectKind::Stabilization => Glyph::Expand,
+            EffectKind::Mask => Glyph::Picture,
+            EffectKind::CustomShader | EffectKind::ColorLut => Glyph::Document,
+            _ => Glyph::Film,
+        };
+        let (click, start, drag, end) =
+            (state.clone(), state.clone(), state.clone(), state.clone());
+        let row = RawButton::new(
+            Style::default()
+                .size(width - 26.0, 42.0)
+                .flex_row()
+                .gap(8.0)
+                .padding_all(8.0),
+            move || click.click_gallery_effect(kind),
+        )
+        .with_drag_start(move |point, rect| {
+            start.begin_effect_drag(
+                kind,
+                Point {
                     x: point.x + rect.x,
                     y: point.y + rect.y,
-                })
-            })
-            .with_drag_end(move || end.end_effect_drag())
-            .background(panel())
-            .corner_radius(5.0)
-            .hover_style(StateStyle::new().background(surface()))
-            .focus_style(StateStyle::new().outline(accent(), 2.0))
-            .child(glyph(
-                icon,
-                if category == EffectCategory::Audio {
-                    AUDIO
-                } else {
-                    VIDEO
                 },
-                18.0,
-            ))
-            .child(Box::new(
-                Flex::column()
-                    .gap(3.0)
-                    .child(heading(kind.label(), text_color(), 11.0))
-                    .child(text(
-                        fit(kind.description(), width - 66.0, 10.0),
-                        muted(),
-                        10.0,
-                    )),
-            ));
-            rows.push(with_help(
-                Box::new(row),
-                Help::new(kind.description()).instance(if category == EffectCategory::Audio {
-                    1
-                } else {
-                    0
-                }),
-                state,
-            ));
-        }
-        if rows.len() == 1 {
-            rows.push(text("No matching effects", faint(), 10.0));
-        }
-        groups.push(Box::new(Flex::column().gap(6.0).with_children(rows)) as BoxedWidget);
+            )
+        })
+        .with_drag(move |point, rect| {
+            drag.drag_pointer(Point {
+                x: point.x + rect.x,
+                y: point.y + rect.y,
+            })
+        })
+        .with_drag_end(move || end.end_effect_drag())
+        .background(panel())
+        .corner_radius(5.0)
+        .hover_style(StateStyle::new().background(surface()))
+        .focus_style(StateStyle::new().outline(accent(), 2.0))
+        .child(glyph(
+            icon,
+            if category == EffectCategory::Audio {
+                AUDIO
+            } else {
+                VIDEO
+            },
+            18.0,
+        ))
+        .child(Box::new(
+            Flex::column()
+                .gap(3.0)
+                .child(heading(kind.label(), text_color(), 11.0))
+                .child(text(
+                    fit(kind.description(), width - 66.0, 10.0),
+                    muted(),
+                    10.0,
+                )),
+        ));
+        rows.push(with_help(
+            Box::new(row),
+            Help::new(kind.description()).instance(if category == EffectCategory::Audio {
+                1
+            } else {
+                0
+            }),
+            state,
+        ));
+    }
+    if rows.is_empty() {
+        rows.push(text("No matching effects", faint(), 10.0));
     }
     Box::new(
         Flex::column()
@@ -2958,7 +2966,11 @@ fn effects_gallery(state: &UiState, width: f32) -> BoxedWidget {
             .padding(10.0)
             .background(panel())
             .corner_radius(10.0)
-            .child(library_tabs(state))
+            .child(panel_header(
+                label,
+                text("Library", faint(), 11.0),
+                Vec::new(),
+            ))
             .child(Box::new(
                 TextInput::controlled(&state.effect_query)
                     .width(width - 20.0)
@@ -2967,7 +2979,7 @@ fn effects_gallery(state: &UiState, width: f32) -> BoxedWidget {
             ))
             .child(Box::new(
                 RawScrollView::controlled(fill_style(), state.effect_scroll.clone())
-                    .child(Box::new(Flex::column().gap(16.0).with_children(groups))),
+                    .child(Box::new(Flex::column().gap(6.0).with_children(rows))),
             )),
     )
 }
@@ -2979,8 +2991,11 @@ fn transitions_gallery(state: &UiState, width: f32) -> BoxedWidget {
         .gap(8.0)
         .background(panel())
         .corner_radius(10.0)
-        .child(library_tabs(state))
-        .child(heading("Video transitions", muted(), 11.0));
+        .child(panel_header(
+            "Transitions",
+            text("Library", faint(), 11.0),
+            Vec::new(),
+        ));
     for (label, description, kind) in [
         (
             "Fade",
@@ -3037,24 +3052,76 @@ fn transitions_gallery(state: &UiState, width: f32) -> BoxedWidget {
         ));
     }
     Box::new(rows.child(text(
-        "Drag onto a clip: left half in · right half out",
+        "At a cut: left for entry, right for exit.",
         faint(),
         10.0,
     )))
 }
 
-fn library_tabs(state: &UiState) -> BoxedWidget {
+fn library_sidebar(state: &UiState, compact: bool) -> BoxedWidget {
+    let separator = || Box::new(Flex::row().height(1.0).background(border())) as BoxedWidget;
     let tab = state.library_tab.get();
-    let compact = state.tooltip_viewport.get().width < 1200.0;
-    let mut row = Flex::row().gap(2.0).align(Align::Center);
-    for (label, value, sidebar) in [
-        ("Media", LibraryTab::Media, Sidebar::Media),
-        ("Effects", LibraryTab::Effects, Sidebar::Effects),
-        ("Transitions", LibraryTab::Transitions, Sidebar::Transitions),
+    let inspector = compact && state.sidebar.get() == Sidebar::Inspector;
+    let mut rail = Flex::column()
+        .width(132.0)
+        .padding(8.0)
+        .gap(4.0)
+        .background(panel())
+        .corner_radius(10.0)
+        .child(Box::new(Flex::row().padding_xy(6.0, 4.0).child(heading(
+            "Media",
+            muted(),
+            11.0,
+        ))));
+    for (label, icon, filter) in [
+        ("All Media", Glyph::Folder, MediaFilter::All),
+        ("Videos", Glyph::Film, MediaFilter::Video),
+        ("Images", Glyph::Picture, MediaFilter::Image),
+        ("Sounds", Glyph::Music, MediaFilter::Audio),
     ] {
-        row = row.child(chip(
+        rail = rail.child(library_navigation(
             label,
-            tab == value && (!compact || state.sidebar.get() != Sidebar::Inspector),
+            icon,
+            !inspector && tab == LibraryTab::Media && state.media_filter.get() == filter,
+            state,
+            move |s| {
+                s.media_filter.set(filter);
+                s.library_tab.set(LibraryTab::Media);
+                s.sidebar.set(Sidebar::Media);
+            },
+        ));
+    }
+    rail =
+        rail.child(separator())
+            .child(Box::new(Flex::row().padding_xy(6.0, 4.0).child(heading(
+                "Effects",
+                muted(),
+                11.0,
+            ))));
+    for (label, icon, value, sidebar) in [
+        (
+            "Video Effects",
+            Glyph::Settings,
+            LibraryTab::Effects,
+            Sidebar::Effects,
+        ),
+        (
+            "Sound Effects",
+            Glyph::Volume,
+            LibraryTab::SoundEffects,
+            Sidebar::SoundEffects,
+        ),
+        (
+            "Transitions",
+            Glyph::Split,
+            LibraryTab::Transitions,
+            Sidebar::Transitions,
+        ),
+    ] {
+        rail = rail.child(library_navigation(
+            label,
+            icon,
+            !inspector && tab == value,
             state,
             move |s| {
                 s.library_tab.set(value);
@@ -3063,20 +3130,53 @@ fn library_tabs(state: &UiState) -> BoxedWidget {
         ));
     }
     if compact {
-        row = row.child(chip(
+        rail = rail.child(separator()).child(library_navigation(
             "Inspector",
-            state.sidebar.get() == Sidebar::Inspector,
+            Glyph::List,
+            inspector,
             state,
             |s| s.sidebar.set(Sidebar::Inspector),
         ));
     }
-    Box::new(row)
+    Box::new(rail)
+}
+
+fn library_navigation(
+    label: &str,
+    icon: Glyph,
+    active: bool,
+    state: &UiState,
+    operation: impl Fn(&UiState) + 'static,
+) -> BoxedWidget {
+    let state = state.clone();
+    Box::new(
+        RawButton::new(
+            Style::default()
+                .flex_row()
+                .align(Align::Center)
+                .padding_all(6.0)
+                .gap(7.0)
+                .height(29.0),
+            move || operation(&state),
+        )
+        .background(if active { surface_hover() } else { panel() })
+        .corner_radius(6.0)
+        .hover_style(StateStyle::new().background(surface_hover()))
+        .focus_style(StateStyle::new().outline(accent(), 2.0))
+        .child(glyph(icon, if active { accent() } else { muted() }, 15.0))
+        .child(text(
+            label,
+            if active { text_color() } else { muted() },
+            11.0,
+        )),
+    )
 }
 
 fn library_panel(state: &UiState, project: &Project, width: f32, busy: bool) -> BoxedWidget {
     match state.library_tab.get() {
         LibraryTab::Media => media_bin(state, project, width, busy),
-        LibraryTab::Effects => effects_gallery(state, width),
+        LibraryTab::Effects => effects_gallery(state, width, EffectCategory::Video),
+        LibraryTab::SoundEffects => effects_gallery(state, width, EffectCategory::Audio),
         LibraryTab::Transitions => transitions_gallery(state, width),
     }
 }
@@ -3267,52 +3367,6 @@ fn media_bin(state: &UiState, project: &Project, width: f32, busy: bool) -> Boxe
     } else {
         Box::new(Flex::column().gap(5.0).with_children(items))
     };
-    let count_of = |kind: Option<MediaKind>| {
-        project
-            .media()
-            .iter()
-            .filter(|media| kind.is_none_or(|kind| media.kind == kind))
-            .count()
-    };
-    let filters = [
-        (None, Some("All"), None, MediaFilter::All),
-        (
-            Some(Glyph::Film),
-            None,
-            Some(MediaKind::Video),
-            MediaFilter::Video,
-        ),
-        (
-            Some(Glyph::Music),
-            None,
-            Some(MediaKind::Audio),
-            MediaFilter::Audio,
-        ),
-        (
-            Some(Glyph::Picture),
-            None,
-            Some(MediaKind::Image),
-            MediaFilter::Image,
-        ),
-    ]
-    .into_iter()
-    .map(|(icon, label, kind, option)| {
-        segment(
-            icon,
-            label,
-            Help::new(match option {
-                MediaFilter::All => "Show all media",
-                MediaFilter::Video => "Show videos",
-                MediaFilter::Audio => "Show audio",
-                MediaFilter::Image => "Show images",
-            }),
-            count_of(kind),
-            filter == option,
-            state,
-            move |s| s.media_filter.set(option),
-        )
-    })
-    .collect();
     Box::new(append(
         Flex::column()
             .gap(8.0)
@@ -3353,22 +3407,19 @@ fn media_bin(state: &UiState, project: &Project, width: f32, busy: bool) -> Boxe
                             |s| s.import_dialog(),
                         )),
                 );
-                if state.tooltip_viewport.get().width < 1200.0 {
-                    Box::new(
-                        Flex::column()
-                            .gap(4.0)
-                            .child(library_tabs(state))
-                            .child(Box::new(Flex::row().justify(Justify::End).child(actions))),
-                    ) as BoxedWidget
-                } else {
-                    Box::new(
-                        Flex::row()
-                            .align(Align::Center)
-                            .child(library_tabs(state))
-                            .child(Box::new(Flex::row().grow(1.0)))
-                            .child(actions),
-                    ) as BoxedWidget
-                }
+                let label = match filter {
+                    MediaFilter::All => "All Media",
+                    MediaFilter::Video => "Videos",
+                    MediaFilter::Image => "Images",
+                    MediaFilter::Audio => "Sounds",
+                };
+                Box::new(
+                    Flex::row()
+                        .align(Align::Center)
+                        .child(heading(label, text_color(), 12.0))
+                        .child(Box::new(Flex::row().grow(1.0)))
+                        .child(actions),
+                ) as BoxedWidget
             },
             if state.missing_media.get().is_empty() {
                 Box::new(Flex::row())
@@ -3396,15 +3447,6 @@ fn media_bin(state: &UiState, project: &Project, width: f32, busy: bool) -> Boxe
                     .width(inner)
                     .height(30.0)
                     .placeholder("Search media"),
-            ),
-            Box::new(
-                Flex::row()
-                    .gap(3.0)
-                    .padding(3.0)
-                    .background(background())
-                    .border(border(), 1.0)
-                    .corner_radius(9.0)
-                    .with_children(filters),
             ),
             Box::new(
                 RawScrollView::controlled(fill_style(), state.media_scroll.clone()).child(content),
@@ -3740,7 +3782,14 @@ fn inspector(state: &UiState, project: &Project, width: f32, busy: bool) -> Boxe
     let subtitle;
     let count = state.selected.get().len();
     let (_, linkable) = state.audio_link_state();
-    if count > 1 {
+    if let Some(effect) = state.selected_timed_effect.get().and_then(|id| {
+        project
+            .timed_effects()
+            .iter()
+            .find(|effect| effect.id == id)
+    }) {
+        return timed_effect_inspector(state, project, effect, width, busy, fps);
+    } else if count > 1 {
         subtitle = "Selection";
         rows.extend(selection_rows(state, project, inner));
     } else if let Some((track_id, clip)) = selected_clip(state) {
@@ -3793,11 +3842,11 @@ fn inspector(state: &UiState, project: &Project, width: f32, busy: bool) -> Boxe
                     .padding(12.0)
                     .background(panel())
                     .corner_radius(10.0)
-                    .child(if state.tooltip_viewport.get().width < 1200.0 {
-                        library_tabs(state)
-                    } else {
-                        panel_header("Inspector", text("Selection", faint(), 11.0), Vec::new())
-                    })
+                    .child(panel_header(
+                        "Inspector",
+                        text("Selection", faint(), 11.0),
+                        Vec::new(),
+                    ))
                     .child(Box::new(
                         Flex::row()
                             .gap(6.0)
@@ -4484,14 +4533,146 @@ fn inspector(state: &UiState, project: &Project, width: f32, busy: bool) -> Boxe
             .padding(12.0)
             .background(panel())
             .corner_radius(10.0)
-            .child(if state.tooltip_viewport.get().width < 1200.0 {
-                library_tabs(state)
-            } else {
-                panel_header("Inspector", text(subtitle, faint(), 11.0), Vec::new())
-            })
+            .child(panel_header(
+                "Inspector",
+                text(subtitle, faint(), 11.0),
+                Vec::new(),
+            ))
             .child(Box::new(
                 RawScrollView::controlled(fill_style(), state.inspector_scroll.clone())
                     .child(Box::new(Flex::column().gap(10.0).with_children(rows))),
+            )),
+    )
+}
+
+fn timed_effect_inspector(
+    state: &UiState,
+    project: &Project,
+    effect: &crate::timeline::effects::TimedEffect,
+    width: f32,
+    busy: bool,
+    fps: (u32, u32),
+) -> BoxedWidget {
+    let id = effect.id;
+    let seconds = f64::from(fps.1) / f64::from(fps.0);
+    let edit = move |s: &UiState, update: &dyn Fn(&mut crate::timeline::effects::TimedEffect)| {
+        let value = s
+            .editor
+            .borrow()
+            .project()
+            .timed_effects()
+            .iter()
+            .find(|effect| effect.id == id)
+            .cloned();
+        if let Some(mut value) = value {
+            update(&mut value);
+            s.edit(Command::SetTimedEffect {
+                id,
+                effect: Some(Box::new(value)),
+            });
+        }
+    };
+    let mut timing = Vec::new();
+    for (start, label, value, max) in [
+        (
+            true,
+            "Start",
+            effect.start_frame,
+            u64::MAX - effect.duration_frames,
+        ),
+        (
+            false,
+            "Duration",
+            effect.duration_frames,
+            u64::MAX - effect.start_frame,
+        ),
+    ] {
+        timing.push(numeric_row(
+            state,
+            NumericSpec {
+                label,
+                min: if start { 0.0 } else { seconds },
+                max: max as f64 * seconds,
+                slider_max: Some((value as f64 * seconds * 2.0).max(60.0)),
+                step: seconds,
+                precision: 3,
+                unit: "s",
+                default: if start { 0.0 } else { 1.0 },
+            },
+            value as f64 * seconds,
+            !busy,
+            move |s, value| {
+                let frames = ((value / seconds).round() as u64).min(max);
+                edit(s, &|effect| {
+                    if start {
+                        effect.start_frame = frames
+                    } else {
+                        effect.duration_frames = frames.max(1)
+                    }
+                });
+            },
+        ));
+    }
+    let mut targets = Vec::new();
+    let (mut video, mut audio) = (0, 0);
+    for track in project.tracks().iter().filter(|track| !track.subtitles) {
+        let fallback = if track.kind == TrackKind::Video {
+            video += 1;
+            format!("Video {video}")
+        } else {
+            audio += 1;
+            format!("Sound {audio}")
+        };
+        if effect.settings.accepts(track) {
+            let target = track.id;
+            let checked = effect.targets.contains(&target);
+            targets.push(enabled_chip(
+                &track.display_name(&fallback),
+                checked,
+                !busy,
+                state,
+                move |s| {
+                    edit(s, &|effect| {
+                        if checked {
+                            effect.targets.retain(|id| *id != target);
+                        } else {
+                            effect.targets.push(target);
+                            effect.targets.sort_unstable();
+                        }
+                    })
+                },
+            ));
+        }
+    }
+    Box::new(
+        Flex::column()
+            .width(width)
+            .padding(12.0)
+            .gap(8.0)
+            .background(panel())
+            .corner_radius(10.0)
+            .child(panel_header(
+                "Inspector",
+                text("Effect", faint(), 11.0),
+                Vec::new(),
+            ))
+            .child(heading(effect.settings.kind().label(), text_color(), 14.0))
+            .child(Box::new(
+                RawScrollView::controlled(fill_style(), state.inspector_scroll.clone()).child(
+                    Box::new(
+                        Flex::column()
+                            .gap(10.0)
+                            .child(section("Timing", timing))
+                            .child(section("Target tracks", targets))
+                            .child(secondary_button(
+                                Some(Glyph::Trash),
+                                "Remove effect",
+                                !busy,
+                                state,
+                                move |s| s.remove_timed_effect(id),
+                            )),
+                    ),
+                ),
             )),
     )
 }
@@ -4614,6 +4795,16 @@ fn timeline_lanes(state: &UiState, project: &Project, fps: (u32, u32)) -> Vec<La
                 })
                 .collect(),
         })
+        .chain(std::iter::once(Lane {
+            track_id: EFFECTS_TRACK_ID,
+            kind: TrackKind::Effects,
+            label: "Effects".into(),
+            locked: false,
+            hidden: false,
+            base: false,
+            clips: Vec::new(),
+            removable: false,
+        }))
         .collect()
 }
 
@@ -5053,7 +5244,7 @@ pub(crate) fn build(state: &UiState, viewport: Size) -> BoxedWidget {
     let timeline_height = if expanded_timeline {
         (viewport.height * 0.46).clamp(260.0, 430.0)
     } else {
-        (viewport.height * 0.34).clamp(212.0, 330.0)
+        (viewport.height * 0.36).clamp(242.0, 348.0)
     };
     let timeline = Flex::column()
         .height(timeline_height)
@@ -5236,34 +5427,24 @@ pub(crate) fn build(state: &UiState, viewport: Size) -> BoxedWidget {
     let status_height = 24.0;
     let workspace_height =
         (viewport.height - 46.0 - timeline_height - status_height - 6.0 * 3.0).max(150.0);
-    let side_width = if compact { 264.0 } else { 288.0 };
+    let side_width = if compact { 236.0 } else { 264.0 };
     let monitors = Box::new(Flex::row().gap(6.0).grow(1.0).child(source).child(program));
-    let workspace: BoxedWidget = if compact {
-        let active = state.sidebar.get();
-        Box::new(
-            Flex::row()
-                .gap(6.0)
-                .height(workspace_height)
-                .child(Box::new(Flex::column().width(side_width).gap(6.0).child(
-                    Box::new(Flex::column().grow(1.0).child(match active {
-                        Sidebar::Media => media_bin(state, project, side_width, busy),
-                        Sidebar::Effects => effects_gallery(state, side_width),
-                        Sidebar::Transitions => transitions_gallery(state, side_width),
-                        Sidebar::Inspector => inspector(state, project, side_width, busy),
-                    })),
-                )))
-                .child(monitors),
-        )
+    let left = if compact && state.sidebar.get() == Sidebar::Inspector {
+        inspector(state, project, side_width, busy)
     } else {
-        Box::new(
-            Flex::row()
-                .gap(6.0)
-                .height(workspace_height)
-                .child(library_panel(state, project, side_width, busy))
-                .child(monitors)
-                .child(inspector(state, project, side_width + 4.0, busy)),
-        )
+        library_panel(state, project, side_width, busy)
     };
+    let workspace = Flex::row()
+        .gap(6.0)
+        .height(workspace_height)
+        .child(library_sidebar(state, compact))
+        .child(left)
+        .child(monitors);
+    let workspace: BoxedWidget = Box::new(if compact {
+        workspace
+    } else {
+        workspace.child(inspector(state, project, 292.0, busy))
+    });
 
     let mut status = Flex::row()
         .height(status_height)
@@ -7260,12 +7441,12 @@ mod tests {
             assert!(painter.labels.iter().any(|label| label == "Cut"));
             assert!(painter.labels.iter().any(|label| label == "VIDEO"));
             assert!(painter.labels.iter().any(|label| label == "AUDIO"));
-            scene.hit_test(point(&painter, "Sepia")).unwrap()();
+            scene.hit_test(point(&painter, "Reverse")).unwrap()();
         });
         assert!(state.menu.peek().is_none());
         assert_eq!(
             selected_clip(&state).unwrap().1.effect_stack,
-            [EffectKind::Sepia]
+            [EffectKind::Reverse]
         );
         state.undo();
         assert_eq!(state.editor.borrow().project(), &before);
@@ -7700,7 +7881,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
-    fn gallery_search_groups_and_click_apply_to_the_selected_clip() {
+    fn gallery_search_groups_and_timed_cards_offer_drag() {
         for category in [EffectCategory::Video, EffectCategory::Audio] {
             let all = gallery_effects("", category);
             assert!(all.contains(&EffectKind::Reverse));
@@ -7730,7 +7911,7 @@ mod tests {
         let scene = creamui::reactive::with_context_scope(|| {
             creamui::reactive::provide_context(creamui::ThemeProvider::new(creamui::Theme::dark()));
             Renderer::new().render(
-                effects_gallery(&state, 288.0),
+                effects_gallery(&state, 288.0, EffectCategory::Video),
                 Size {
                     width: 288.0,
                     height: 896.0,
@@ -7738,8 +7919,8 @@ mod tests {
                 &mut painter,
             )
         });
-        assert!(painter.labels.iter().any(|label| label == "Video effects"));
-        assert!(painter.labels.iter().any(|label| label == "Audio effects"));
+        assert!(painter.labels.iter().any(|label| label == "Video Effects"));
+        assert!(!painter.labels.iter().any(|label| label == "Sound Effects"));
         assert!(!painter.labels.iter().any(|label| label == "Reverse"));
         let rect = painter
             .bounds
@@ -7772,15 +7953,15 @@ mod tests {
             })
             .unwrap()();
         assert_eq!(
-            selected_clip(&state).unwrap().1.effect_stack,
-            [EffectKind::Sepia]
+            state.status.peek(),
+            "Drag the effect onto the Effects track"
         );
-        state.undo();
+        assert!(selected_clip(&state).unwrap().1.effect_stack.is_empty());
         assert_eq!(state.editor.borrow().project(), &before);
     }
 
     #[test]
-    fn gallery_tabs_remain_selected_across_layouts_and_effect_chips_select_controls() {
+    fn sidebar_navigation_remains_selected_across_layouts_and_effect_chips_select_controls() {
         let state = UiState::new();
         let draw = |width| {
             let mut painter = TestPainter::default();
@@ -7800,7 +7981,7 @@ mod tests {
         let rect = painter
             .bounds
             .iter()
-            .find(|(label, _)| label == "Effects")
+            .find(|(label, _)| label == "Video Effects")
             .unwrap()
             .1;
         scene
@@ -7813,7 +7994,7 @@ mod tests {
         assert!(state.sidebar.peek() == Sidebar::Effects);
         for width in [1000.0, 1280.0] {
             let (_, painter) = draw(width);
-            assert!(painter.labels.iter().any(|label| label == "Video effects"));
+            assert!(painter.labels.iter().any(|label| label == "Video Effects"));
         }
         assert!(state.edit(Command::ImportMedia(Media {
             id: 1,
@@ -7824,9 +8005,10 @@ mod tests {
         })));
         state.insert_media(1);
         assert!(!draw(1280.0).1.labels.iter().any(|label| label == "fx"));
-        for kind in [EffectKind::Sepia, EffectKind::ColorCorrection] {
-            state.click_gallery_effect(kind);
+        for (kind, start) in [(EffectKind::Sepia, 0), (EffectKind::ColorCorrection, 30)] {
+            state.insert_timed_effect(kind, start, None);
         }
+        state.zoom_timeline(state.timeline_zoom.peek() - 2);
         state.select_clip(None);
         state.library_tab.set(LibraryTab::Media);
         let (_, painter) = draw(1280.0);
@@ -7841,27 +8023,42 @@ mod tests {
             .find(|(label, _)| label == "Sepia")
             .unwrap()
             .1;
-        scene
-            .hit_test(Point {
-                x: chip.x + chip.width / 2.0,
-                y: chip.y + chip.height / 2.0,
-            })
-            .unwrap()();
-        assert!(matches!(
-            state.selected_detail.peek(),
-            Some((_, ClipDetail::Effect(EffectKind::Sepia)))
-        ));
-        assert!(draw(1280.0).1.labels.iter().any(|label| label == "Amount"));
+        let point = Point {
+            x: chip.x + chip.width / 2.0,
+            y: chip.y + chip.height / 2.0,
+        };
+        let (area, start) = scene.drag_start_at(point).unwrap();
+        start(
+            Point {
+                x: point.x - area.x,
+                y: point.y - area.y,
+            },
+            area,
+        );
+        assert_eq!(state.selected_timed_effect.peek(), Some(0));
+        assert!(
+            draw(1280.0)
+                .1
+                .labels
+                .iter()
+                .any(|label| label == "TARGET TRACKS")
+        );
         state.select_clip(state.primary_clip());
-        assert!(state.selected_detail.peek().is_none());
-        assert!(!draw(1280.0).1.labels.iter().any(|label| label == "Amount"));
+        assert!(state.selected_timed_effect.peek().is_none());
+        assert!(
+            !draw(1280.0)
+                .1
+                .labels
+                .iter()
+                .any(|label| label == "TARGET TRACKS")
+        );
         state.undo();
         state.undo();
         assert!(!draw(1280.0).1.labels.iter().any(|label| label == "Sepia"));
     }
 
     #[test]
-    fn gallery_applies_effects_and_selected_effect_inspector_removes_with_one_undo() {
+    fn selected_legacy_effect_inspector_removes_with_one_undo() {
         let state = UiState::new();
         assert!(state.edit(Command::ImportMedia(Media {
             id: 1,
@@ -7877,7 +8074,12 @@ mod tests {
             EffectKind::ColorCorrection,
             EffectKind::Reverse,
         ] {
-            state.click_gallery_effect(kind);
+            assert!(state.edit(Command::ApplyEffect {
+                track_id: target.0,
+                clip_id: target.1,
+                kind,
+                path: None,
+            }));
         }
         let applied = state.editor.borrow().project().clone();
         assert_eq!(
@@ -7948,6 +8150,66 @@ mod tests {
     }
 
     #[test]
+    fn each_transition_marker_on_a_shared_cut_selects_its_drop_side() {
+        let state = UiState::new();
+        state.timeline_rect.set(TIMELINE);
+        select_middle_video_at_cuts(&state);
+        let middle = state.primary_clip().unwrap();
+        let (cut, previous) = {
+            let editor = state.editor.borrow();
+            let track = &editor.project().tracks()[0];
+            (track.clips[1].start_frame, (track.id, track.clips[0].id))
+        };
+        let (geometry, order) = state.timeline_geometry(state.editor.borrow().project());
+        let row = order.iter().position(|&index| index == 0).unwrap();
+        let band = geometry.transition_lane(row);
+        for (out, kind, target) in [
+            (false, TransitionKind::Fade, middle),
+            (true, TransitionKind::Dissolve, previous),
+        ] {
+            state.begin_transition_drag(kind, Point::default());
+            state.drag_pointer(Point {
+                x: geometry.x(cut) + if out { 8.0 } else { -8.0 },
+                y: band.y + band.height / 2.0,
+            });
+            state.end_effect_drag();
+            assert!(state.selected_detail.peek() == Some((target, ClipDetail::Transition(out))));
+        }
+        let mut timeline = view(&state);
+        timeline.span = state.visible_frames();
+        let mut painter = TestPainter::default();
+        let scene = creamui::reactive::with_context_scope(|| {
+            creamui::reactive::provide_context(creamui::ThemeProvider::new(creamui::Theme::dark()));
+            Renderer::new().render(
+                Box::new(timeline),
+                Size {
+                    width: TIMELINE.width,
+                    height: TIMELINE.height,
+                },
+                &mut painter,
+            )
+        });
+        for (symbol, out, target) in [("↘", false, middle), ("↗", true, previous)] {
+            let marker = painter
+                .bounds
+                .iter()
+                .find(|(label, _)| label == symbol)
+                .unwrap()
+                .1;
+            let x = marker.x + marker.width / 2.0;
+            assert_eq!(x >= geometry.x(cut), out);
+            state.select_clip(None);
+            scene
+                .hit_test(Point {
+                    x,
+                    y: marker.y + marker.height / 2.0,
+                })
+                .unwrap()();
+            assert!(state.selected_detail.peek() == Some((target, ClipDetail::Transition(out))));
+        }
+    }
+
+    #[test]
     fn transition_markers_select_editors_and_remove_clears_detail() {
         let state = UiState::new();
         state.timeline_rect.set(Rect {
@@ -7955,7 +8217,7 @@ mod tests {
             height: 400.0,
             ..Rect::default()
         });
-        assert!(state.add_title());
+        select_middle_video_at_cuts(&state);
         let target = state.primary_clip().unwrap();
         set_transition_kind(&state, false, Some(TransitionKind::Slide));
         let project = state.editor.borrow().project().clone();
@@ -8039,7 +8301,7 @@ mod tests {
     }
 
     #[test]
-    fn gallery_rejects_incompatible_and_applied_effects() {
+    fn clicking_timed_gallery_effects_never_edits_clips() {
         for (media_kind, accepted, rejected) in [
             (
                 MediaKind::Image,
@@ -8064,9 +8326,13 @@ mod tests {
             let before = state.editor.borrow().project().clone();
             state.click_gallery_effect(rejected);
             assert_eq!(state.editor.borrow().project(), &before);
-            assert_eq!(state.status.peek(), "Select a clip or drag onto one");
+            assert_eq!(
+                state.status.peek(),
+                "Drag the effect onto the Effects track"
+            );
             state.click_gallery_effect(accepted);
             let applied = state.editor.borrow().project().clone();
+            assert_eq!(applied, before);
             state.click_gallery_effect(accepted);
             assert_eq!(state.editor.borrow().project(), &applied);
         }
@@ -8130,7 +8396,12 @@ mod tests {
 
     fn apply_selected_effect(state: &UiState, kind: EffectKind) {
         let target = state.primary_clip().unwrap();
-        state.click_gallery_effect(kind);
+        assert!(state.edit(Command::ApplyEffect {
+            track_id: target.0,
+            clip_id: target.1,
+            kind,
+            path: None,
+        }));
         state.select_detail(target, ClipDetail::Effect(kind));
         assert!(selected_clip(state).unwrap().1.effect_stack.contains(&kind));
     }
@@ -10813,7 +11084,7 @@ mod tests {
                 .map(|lane| lane.track_id)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(track_ids(), [1, 0, 2, 3]);
+        assert_eq!(track_ids(), [1, 0, 2, 3, crate::timeline::EFFECTS_TRACK_ID]);
         state.open_settings();
         state.settings_page.set(SettingsPage::Timeline);
         creamui::reactive::with_context_scope(|| {
@@ -10841,11 +11112,11 @@ mod tests {
             state.settings.peek().video_track_order,
             VideoTrackOrder::Ascending
         );
-        assert_eq!(track_ids(), [0, 1, 2, 3]);
+        assert_eq!(track_ids(), [0, 1, 2, 3, crate::timeline::EFFECTS_TRACK_ID]);
         assert_eq!(state.editor.borrow().project(), &before);
         assert!(!state.dirty.peek());
         state.toggle_video_track_order();
-        assert_eq!(track_ids(), [1, 0, 2, 3]);
+        assert_eq!(track_ids(), [1, 0, 2, 3, crate::timeline::EFFECTS_TRACK_ID]);
     }
 
     #[test]
@@ -11245,6 +11516,41 @@ mod tests {
 
     fn release(view: &TimelineView) {
         view.on_drag_end().unwrap()();
+    }
+
+    #[test]
+    fn timed_effect_clicks_at_center_and_edges_do_not_edit_but_drags_do() {
+        let state = UiState::new();
+        state.insert_timed_effect(EffectKind::Grayscale, 30, None);
+        state.dirty.set(false);
+        let before = state.editor.borrow().project().clone();
+        let revision = state.revision.peek();
+        let timeline = view(&state);
+        let y = lane_y(&timeline, EFFECTS_TRACK_ID);
+        for frame in [30.75, 45.75, 59.75] {
+            press(&timeline, at(frame), y);
+            release(&timeline);
+            assert_eq!(state.selected_timed_effect.peek(), Some(0));
+            assert_eq!(state.editor.borrow().project(), &before);
+            assert_eq!(state.revision.peek(), revision);
+            assert!(!state.dirty.peek());
+        }
+        for (from, to, start, duration) in [
+            (45.75, 46.75, 31, 30),
+            (30.75, 31.75, 31, 29),
+            (59.75, 60.75, 30, 31),
+        ] {
+            press(&timeline, at(from), y);
+            drag_to(&timeline, at(to), y);
+            release(&timeline);
+            let effect = state.editor.borrow().project().timed_effects()[0].clone();
+            assert_eq!(
+                (effect.start_frame, effect.duration_frames),
+                (start, duration)
+            );
+            state.undo();
+            assert_eq!(state.editor.borrow().project(), &before);
+        }
     }
 
     #[test]
@@ -11839,7 +12145,7 @@ mod tests {
         use crate::timeline::SlideDirection;
         let state = UiState::new();
         set_transition_kind(&state, true, Some(TransitionKind::Slide));
-        state.run(Action::AddTitle);
+        select_middle_video_at_cuts(&state);
         set_transition_kind(&state, false, Some(TransitionKind::Dissolve));
         set_transition_kind(&state, true, Some(TransitionKind::Slide));
         let clip = selected_clip(&state).unwrap().1;
@@ -11932,7 +12238,7 @@ mod tests {
     #[test]
     fn transition_rows_are_clickable_and_fit_a_narrow_inspector() {
         let state = UiState::new();
-        state.run(Action::AddTitle);
+        select_middle_video_at_cuts(&state);
         set_transition_kind(&state, false, Some(TransitionKind::Slide));
         set_transition_kind(&state, true, Some(TransitionKind::Slide));
         creamui::reactive::with_context_scope(|| {
@@ -12004,7 +12310,7 @@ mod tests {
         use crate::timeline::TransitionKind;
         let state = UiState::new();
         set_transition_kind(&state, false, Some(TransitionKind::Fade));
-        state.run(Action::AddTitle);
+        select_middle_video_at_cuts(&state);
         set_transition_kind(&state, false, Some(TransitionKind::Dissolve));
         assert_eq!(
             selected_clip(&state)
@@ -12070,6 +12376,21 @@ mod tests {
         assert!(selected_clip(&state).unwrap().1.transition.is_none());
         state.run(Action::Undo);
         assert!(selected_clip(&state).unwrap().1.transition.is_some());
+    }
+
+    fn select_middle_video_at_cuts(state: &UiState) {
+        assert!(state.edit(Command::ImportMedia(Media {
+            id: 1,
+            path: "scene.mp4".into(),
+            kind: MediaKind::Video,
+            duration_us: Some(3_000_000),
+            has_audio: false,
+        })));
+        state.insert_media(1);
+        state.insert_media(1);
+        let middle = state.primary_clip();
+        state.insert_media(1);
+        state.select_clip(middle);
     }
 
     #[test]

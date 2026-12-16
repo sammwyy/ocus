@@ -55,6 +55,20 @@ pub(super) fn migrate_media(project: &mut Project, path: Option<&Path>) -> io::R
                 *lut = parent.join(&*lut);
             }
         }
+        use crate::timeline::{Effect, EffectShader, effects::TimedEffectSettings};
+        for effect in project.effects_track.iter_mut().flatten() {
+            let path = match &mut effect.settings {
+                TimedEffectSettings::Shader(Effect {
+                    shader: EffectShader::File(path),
+                    ..
+                })
+                | TimedEffectSettings::ColorLut(path) => path,
+                _ => continue,
+            };
+            if path.is_relative() {
+                *path = parent.join(&*path);
+            }
+        }
     }
     let mut repaired = 0;
     for index in 0..project.media.len() {
